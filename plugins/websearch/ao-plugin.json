@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "api_version": "2.0",
+  "id": "official/websearch",
+  "version": "0.1.0",
+  "license": "MIT",
+  "kind": "connector",
+  "subtype": "gateway-bridge",
+  "name": {
+    "en": "Multi-Engine Web Search",
+    "zh": "多引擎网络搜索"
+  },
+  "summary": {
+    "en": "Pure-stdlib Tier-2 multi-provider web search connector (Tavily, Jina, Serper) for non-Magpie users with explicit API key isolation.",
+    "zh": "面向非 Magpie 用户的纯标准库多引擎搜索连接器（支持 Tavily / Jina / Serper），采用显式环境变量与空环境隔离。"
+  },
+  "provides": [
+    "connector.gateway_bridge"
+  ],
+  "capabilities": [
+    "web_research",
+    "needs_input_resume",
+    "quota_hint"
+  ],
+  "compatibility": {
+    "min_ao_version": "2.1.0",
+    "os": [
+      "macos",
+      "linux",
+      "windows"
+    ],
+    "runtimes": [
+      {
+        "name": "python3",
+        "min_version": "3.10.0"
+      }
+    ]
+  },
+  "trust_tier": "external",
+  "billing_hint": "api",
+  "trust": {
+    "integration_mode": "official-api",
+    "quota_isolation": "independent_consumer",
+    "writes_workspace": false,
+    "permissions": {
+      "network": [
+        "api.tavily.com",
+        "s.jina.ai",
+        "google.serper.dev"
+      ],
+      "env": [
+        "TAVILY_API_KEY",
+        "JINA_API_KEY",
+        "SERPER_API_KEY",
+        "WEBSEARCH_PROVIDER",
+        "TAVILY_API_BASE",
+        "JINA_API_BASE",
+        "SERPER_API_BASE"
+      ],
+      "filesystem": [
+        "plugin_data_dir_only"
+      ]
+    }
+  },
+  "transport": {
+    "type": "stdio-rpc",
+    "protocol_version": "2.0",
+    "command": [
+      "python3",
+      "server.py"
+    ]
+  }
+}
