@@ -1,0 +1,50 @@
+name: CI (macOS)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "plugins/**"
+      - "scripts/**"
+      - "tests/**"
+      - ".github/workflows/macos.yml"
+  pull_request:
+    paths:
+      - "plugins/**"
+      - "scripts/**"
+      - "tests/**"
+      - ".github/workflows/macos.yml"
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test-and-conformance-macos:
+    if: github.event_name != 'schedule' || github.repository == 'JazzuLu/agent-offload-plugins'
+    timeout-minutes: 15
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Checkout agent-offload Conformance Suite
+        uses: actions/checkout@v7
+        with:
+          repository: JazzuLu/agent-offload
+          path: _ao_core
+      - name: Run plugin unit tests
+        run: python -m unittest discover -s tests -v
+      - name: Run agent-offload Plugin Conformance Suite
+        env:
+          AGENT_OFFLOAD_REPO: ${{ github.workspace }}/_ao_core
+        run: python scripts/validate_all.py --json
+      - name: Verify deterministic packaging
+        run: python scripts/package_plugins.py
