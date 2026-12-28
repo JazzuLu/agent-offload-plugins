@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "api_version": "2.0",
+  "id": "official/pack-free-quota-personal-agents",
+  "version": "0.1.0",
+  "license": "MIT",
+  "kind": "pack",
+  "subtype": "bundle",
+  "name": {
+    "en": "Free-Quota Personal Agents Series",
+    "zh": "免费额度 Personal Agent 系列"
+  },
+  "summary": {
+    "en": "Curated Personal Agent & bridge lineup designed to turn idle consumer quotas into async Brain workers.",
+    "zh": "精选 Personal Agent 与本地桥接系列，把闲置免费/订阅额度变成主脑的异步调研外脑。"
+  },
+  "provides": [
+    "pack.bundle"
+  ],
+  "capabilities": [
+    "curated_series",
+    "web_research"
+  ],
+  "compatibility": {
+    "min_ao_version": "2.1.0",
+    "os": [
+      "macos",
+      "linux",
+      "windows"
+    ]
+  },
+  "trust_tier": "external",
+  "billing_hint": "free-quota",
+  "trust": {
+    "integration_mode": "official-api",
+    "quota_isolation": "independent_consumer",
+    "writes_workspace": false,
+    "permissions": {
+      "network": [],
+      "env": [],
+      "filesystem": []
+    }
+  },
+  "transport": {
+    "type": "declarative-pack",
+    "featured_series": true,
+    "members": [
+      "official/grok-bot",
+      "official/magpie-bridge",
+      "official/muse",
+      "official/gemini-app"
+    ]
+  }
+}

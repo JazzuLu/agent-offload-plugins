@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "api_version": "2.0",
+  "id": "official/muse",
+  "version": "0.1.0",
+  "license": "MIT",
+  "kind": "connector",
+  "subtype": "personal-agent",
+  "name": {
+    "en": "Muse Personal Agent",
+    "zh": "Muse 个人助手"
+  },
+  "summary": {
+    "en": "Unlock your Meta Muse agentic quota via the official Meta Model API (/v1/responses) from any Brain CLI.",
+    "zh": "通过官方 Meta Model API 接入 Muse 个人助手额度，在任意 CLI 中直接派发异步调研与日常任务。"
+  },
+  "provides": [
+    "connector.personal_agent"
+  ],
+  "capabilities": [
+    "web_research",
+    "async_jobs",
+    "needs_input_resume",
+    "multi_turn_session",
+    "quota_hint"
+  ],
+  "compatibility": {
+    "min_ao_version": "2.1.0",
+    "os": [
+      "macos",
+      "linux",
+      "windows"
+    ],
+    "runtimes": [
+      {
+        "name": "python3",
+        "min_version": "3.10.0"
+      }
+    ]
+  },
+  "trust_tier": "external",
+  "billing_hint": "free-quota",
+  "trust": {
+    "integration_mode": "official-api",
+    "quota_isolation": "independent_consumer",
+    "writes_workspace": false,
+    "permissions": {
+      "network": [
+        "api.meta.ai"
+      ],
+      "env": [
+        "MODEL_API_KEY",
+        "MUSE_API_BASE",
+        "MUSE_MODEL"
+      ],
+      "filesystem": [
+        "plugin_data_dir_only"
+      ]
+    }
+  },
+  "transport": {
+    "type": "stdio-rpc",
+    "protocol_version": "2.0",
+    "command": [
+      "python3",
+      "server.py"
+    ]
+  }
+}

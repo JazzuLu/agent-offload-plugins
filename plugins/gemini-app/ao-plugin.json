@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "api_version": "2.0",
+  "id": "official/gemini-app",
+  "version": "0.1.0",
+  "license": "MIT",
+  "kind": "connector",
+  "subtype": "personal-agent",
+  "name": {
+    "en": "Gemini App Deep Research",
+    "zh": "Gemini App 深度研究"
+  },
+  "summary": {
+    "en": "Invoke Google's official Gemini Deep Research Interactions API asynchronously and return citation-backed markdown capsules.",
+    "zh": "通过官方 Gemini Interactions API 异步调用深度研究，将带引用的结构化报告胶囊回流到终端。"
+  },
+  "provides": [
+    "connector.personal_agent"
+  ],
+  "capabilities": [
+    "web_research",
+    "async_jobs",
+    "needs_input_resume",
+    "multi_turn_session",
+    "attachments",
+    "quota_hint"
+  ],
+  "compatibility": {
+    "min_ao_version": "2.1.0",
+    "os": [
+      "macos",
+      "linux",
+      "windows"
+    ],
+    "runtimes": [
+      {
+        "name": "python3",
+        "min_version": "3.10.0"
+      }
+    ]
+  },
+  "trust_tier": "external",
+  "billing_hint": "free-quota",
+  "trust": {
+    "integration_mode": "official-api",
+    "quota_isolation": "independent_consumer",
+    "writes_workspace": false,
+    "permissions": {
+      "network": [
+        "generativelanguage.googleapis.com"
+      ],
+      "env": [
+        "GEMINI_API_KEY",
+        "GEMINI_APP_API_BASE",
+        "GEMINI_APP_AGENT"
+      ],
+      "filesystem": [
+        "plugin_data_dir_only"
+      ]
+    }
+  },
+  "transport": {
+    "type": "stdio-rpc",
+    "protocol_version": "2.0",
+    "command": [
+      "python3",
+      "server.py"
+    ]
+  }
+}
