@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "api_version": "2.0",
+  "id": "official/grok-bot",
+  "version": "0.1.0",
+  "license": "MIT",
+  "kind": "connector",
+  "subtype": "personal-agent",
+  "name": {
+    "en": "Grok Bot Deep Research",
+    "zh": "Grok Bot 深度调研"
+  },
+  "summary": {
+    "en": "Dispatch async web/X deep research on your Grok Bot quota and return an injection-safe handoff capsule straight to your Brain.",
+    "zh": "调用你的 Grok Bot 额度执行异步网页/X 深度调研，将隔离胶囊直接回流给 Brain 写稿。"
+  },
+  "provides": [
+    "connector.personal_agent"
+  ],
+  "capabilities": [
+    "web_research",
+    "async_jobs",
+    "needs_input_resume",
+    "multi_turn_session",
+    "attachments",
+    "quota_hint"
+  ],
+  "compatibility": {
+    "min_ao_version": "2.1.0",
+    "os": [
+      "macos",
+      "linux",
+      "windows"
+    ],
+    "runtimes": [
+      {
+        "name": "python3",
+        "min_version": "3.10.0"
+      }
+    ]
+  },
+  "trust_tier": "external",
+  "billing_hint": "subscription",
+  "trust": {
+    "integration_mode": "official-api",
+    "quota_isolation": "independent_consumer",
+    "writes_workspace": false,
+    "permissions": {
+      "network": [
+        "api.x.ai"
+      ],
+      "env": [
+        "XAI_API_KEY",
+        "GROK_BOT_API_BASE",
+        "GROK_BOT_MODEL"
+      ],
+      "filesystem": [
+        "plugin_data_dir_only"
+      ]
+    }
+  },
+  "transport": {
+    "type": "stdio-rpc",
+    "protocol_version": "2.0",
+    "command": [
+      "python3",
+      "server.py"
+    ]
+  }
+}

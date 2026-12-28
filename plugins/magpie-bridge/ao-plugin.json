@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "api_version": "2.0",
+  "id": "official/magpie-bridge",
+  "version": "0.1.0",
+  "license": "MIT",
+  "kind": "connector",
+  "subtype": "gateway-bridge",
+  "name": {
+    "en": "Magpie Bridge",
+    "zh": "Magpie 本地桥接"
+  },
+  "summary": {
+    "en": "Reuse your locally signed-in Magpie pools, multi-engine websearch, and capability tools under shared-gateway guardrails.",
+    "zh": "零重复登录复用本机已配好的 Magpie 免费/订阅号池、多引擎搜索与能力工具。"
+  },
+  "provides": [
+    "connector.gateway_bridge"
+  ],
+  "capabilities": [
+    "web_research",
+    "gateway_pools",
+    "async_jobs"
+  ],
+  "compatibility": {
+    "min_ao_version": "2.1.0",
+    "os": [
+      "macos",
+      "linux",
+      "windows"
+    ],
+    "runtimes": [
+      {
+        "name": "python3",
+        "min_version": "3.10.0"
+      }
+    ]
+  },
+  "trust_tier": "external",
+  "billing_hint": "free-quota",
+  "trust": {
+    "integration_mode": "local-authorized-bridge",
+    "quota_isolation": "shared_gateway",
+    "writes_workspace": false,
+    "permissions": {
+      "network": [
+        "local_gateway"
+      ],
+      "env": [
+        "HOME",
+        "USERPROFILE",
+        "MAGPIE_ADDR",
+        "MAGPIE_GATEWAY"
+      ],
+      "filesystem": [
+        "plugin_data_dir_only"
+      ]
+    }
+  },
+  "transport": {
+    "type": "stdio-rpc",
+    "protocol_version": "2.0",
+    "command": [
+      "python3",
+      "bridge.py"
+    ]
+  }
+}
