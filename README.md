@@ -18,6 +18,11 @@ Official Tier-2 (`stdio-rpc`) and declarative plugins for [`agent-offload`](http
 | `official/gemini-app` | [`plugins/gemini-app`](plugins/gemini-app) | `connector` (`personal-agent`) | `external` | `independent_consumer` | Async Google Gemini Deep Research via the official Interactions API with background polling, citations, and `previous_interaction_id` resume. |
 | `official/muse` | [`plugins/muse`](plugins/muse) | `connector` (`personal-agent`) | `external` | `independent_consumer` | Async research & agentic tasks via the official Meta Model API (`muse-spark` / `muse-wonder-1.0`) with `needs_input` auth and resume. |
 | `official/pack-free-quota-personal-agents` | [`plugins/pack-free-quota-personal-agents`](plugins/pack-free-quota-personal-agents) | `pack` (`bundle`) | `external` | `independent_consumer` | Curated declarative series bundling all four official Personal Agent & bridge connectors. |
+| `official/websearch` | [`plugins/websearch`](plugins/websearch) | `connector` (`gateway-bridge`) | `external` | `independent_consumer` | Pure-stdlib multi-provider web search (Tavily, Jina, Serper) for non-Magpie users with explicit env-key isolation. |
+| `official/role-python-core` | [`plugins/role-python-core`](plugins/role-python-core) | `role` (`reviewer`) | `read` | `local` | Declarative specialist reviewer for Python 3.10+ stdlib idioms, resource safety, and cross-platform correctness. |
+| `official/role-security-yagni` | [`plugins/role-security-yagni`](plugins/role-security-yagni) | `role` (`reviewer`) | `read` | `local` | Declarative specialist reviewer auditing trust boundaries, security invariants, and YAGNI scope discipline. |
+| `official/role-dx-advocate` | [`plugins/role-dx-advocate`](plugins/role-dx-advocate) | `role` (`reviewer`) | `read` | `local` | Declarative specialist reviewer for CLI ergonomics, actionable error messages, and documentation parity. |
+| `official/role-deep-research-desk` | [`plugins/role-deep-research-desk`](plugins/role-deep-research-desk) | `role` (`planner`) | `read` | `local` | Declarative specialist role for structured multi-source synthesis and `[VERIFIED]`/`[INFERRED]` citation verification. |
 
 ## Quick Start
 

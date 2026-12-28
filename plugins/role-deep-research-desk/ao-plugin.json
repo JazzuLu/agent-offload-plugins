@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "api_version": "2.0",
+  "id": "official/role-deep-research-desk",
+  "version": "0.1.0",
+  "license": "MIT",
+  "kind": "role",
+  "subtype": "planner",
+  "name": {
+    "en": "Deep Research Desk",
+    "zh": "深度调研分析席"
+  },
+  "summary": {
+    "en": "Read-only specialist role for structured multi-source synthesis, citation verification, and explicit [VERIFIED]/[INFERRED] evidence separation.",
+    "zh": "专注多源结构化综合、引用核验及严格区分 [VERIFIED]/[INFERRED] 证据的只读深度调研角色。"
+  },
+  "provides": [
+    "role.declarative"
+  ],
+  "capabilities": [
+    "code_read"
+  ],
+  "compatibility": {
+    "min_ao_version": "2.1.0",
+    "os": [
+      "macos",
+      "linux",
+      "windows"
+    ]
+  },
+  "trust_tier": "read",
+  "billing_hint": "local-free",
+  "trust": {
+    "integration_mode": "local-dev",
+    "quota_isolation": "local",
+    "writes_workspace": false,
+    "permissions": {
+      "network": [],
+      "env": [],
+      "filesystem": [
+        "workspace_read_only"
+      ]
+    }
+  },
+  "transport": {
+    "type": "declarative-role",
+    "entry": "role.md"
+  }
+}

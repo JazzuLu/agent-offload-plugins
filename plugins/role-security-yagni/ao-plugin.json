@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "api_version": "2.0",
+  "id": "official/role-security-yagni",
+  "version": "0.1.0",
+  "license": "MIT",
+  "kind": "role",
+  "subtype": "reviewer",
+  "name": {
+    "en": "Security & YAGNI Reviewer",
+    "zh": "安全与 YAGNI 审查专家"
+  },
+  "summary": {
+    "en": "Read-only specialist reviewer auditing trust boundaries, injection/SSRF/path-traversal risks, and speculative over-engineering.",
+    "zh": "专注信任边界、注入/SSRF/路径穿越风险及过度设计（YAGNI）的只读专家审查角色。"
+  },
+  "provides": [
+    "role.declarative"
+  ],
+  "capabilities": [
+    "code_read"
+  ],
+  "compatibility": {
+    "min_ao_version": "2.1.0",
+    "os": [
+      "macos",
+      "linux",
+      "windows"
+    ]
+  },
+  "trust_tier": "read",
+  "billing_hint": "local-free",
+  "trust": {
+    "integration_mode": "local-dev",
+    "quota_isolation": "local",
+    "writes_workspace": false,
+    "permissions": {
+      "network": [],
+      "env": [],
+      "filesystem": [
+        "workspace_read_only"
+      ]
+    }
+  },
+  "transport": {
+    "type": "declarative-role",
+    "entry": "role.md"
+  }
+}

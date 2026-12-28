@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "api_version": "2.0",
+  "id": "official/role-python-core",
+  "version": "0.1.0",
+  "license": "MIT",
+  "kind": "role",
+  "subtype": "reviewer",
+  "name": {
+    "en": "Python Core Reviewer",
+    "zh": "Python 核心审查专家"
+  },
+  "summary": {
+    "en": "Read-only specialist reviewer enforcing Python 3.10+ stdlib idioms, zero-dep discipline, resource safety, and cross-platform correctness.",
+    "zh": "专注 Python 3.10+ 标准库惯用法、零外部依赖纪律、资源安全与跨平台正确性的只读专家审查角色。"
+  },
+  "provides": [
+    "role.declarative"
+  ],
+  "capabilities": [
+    "code_read"
+  ],
+  "compatibility": {
+    "min_ao_version": "2.1.0",
+    "os": [
+      "macos",
+      "linux",
+      "windows"
+    ]
+  },
+  "trust_tier": "read",
+  "billing_hint": "local-free",
+  "trust": {
+    "integration_mode": "local-dev",
+    "quota_isolation": "local",
+    "writes_workspace": false,
+    "permissions": {
+      "network": [],
+      "env": [],
+      "filesystem": [
+        "workspace_read_only"
+      ]
+    }
+  },
+  "transport": {
+    "type": "declarative-role",
+    "entry": "role.md"
+  }
+}
