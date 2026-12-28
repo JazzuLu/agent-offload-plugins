@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -16,13 +17,16 @@ SERVER_PATH = REPO_ROOT / "plugins" / "websearch" / "server.py"
 
 
 def _rpc_call(requests: list[dict], env: dict[str, str] | None = None) -> list[dict]:
+    child_env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP") if k in os.environ}
+    if env:
+        child_env.update(env)
     stdin_text = "\n".join(json.dumps(r) for r in requests) + "\n"
     proc = subprocess.run(
         [sys.executable, str(SERVER_PATH)],
         input=stdin_text,
         text=True,
         capture_output=True,
-        env=env if env is not None else {},
+        env=child_env,
         timeout=10,
     )
     if proc.returncode != 0:
