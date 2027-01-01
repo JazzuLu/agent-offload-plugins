@@ -398,10 +398,41 @@ def _handle_handshake(params: dict[str, Any]) -> dict[str, Any]:
             "quota_hint": None,
         }
 
+    # Fast offline JWT expiry check (<1ms) before spending handshake budget on network
+    token_exp = cc.jwt_expiry_unix(str(creds["accessToken"]))
+    if token_exp is not None and token_exp <= int(time.time()) + 30:
+        return {
+            "protocol_version": PROTOCOL_VERSION,
+            "plugin_version": PLUGIN_VERSION,
+            "capabilities": ["web_research", "async_jobs", "needs_input_resume", "multi_turn_session", "attachments", "quota_hint"],
+            "auth_status": "expired",
+            "doctor": {"ok": False, "hints": ["Saved Grok Bot JWT has expired; run `server.py login` or dispatch to re-authenticate."]},
+            "quota_hint": None,
+        }
+
+    # If a fresh verified quota snapshot (<300s) is cached in AO_PLUGIN_DATA_DIR, answer
+    # handshake instantly (<5ms) so slow cross-border TLS handshakes never trip the 3s cap.
+    cached_quota = creds.get("cachedQuotaHint")
+    cached_at = int(creds.get("quotaCachedAt") or 0)
+    if isinstance(cached_quota, dict) and cached_at > 0 and (time.time() - cached_at) < 300:
+        return {
+            "protocol_version": PROTOCOL_VERSION,
+            "plugin_version": PLUGIN_VERSION,
+            "capabilities": ["web_research", "async_jobs", "needs_input_resume", "multi_turn_session", "attachments", "quota_hint"],
+            "auth_status": "authenticated",
+            "doctor": {"ok": True, "hints": []},
+            "quota_hint": cached_quota,
+        }
+
     try:
-        # Single fast authenticated probe (<= 2.0s total budget, well under Spec 01 3s handshake cap)
+        # Single fast authenticated probe (<= 2.4s total budget, under Spec 01 3s handshake cap)
         client = _make_cloud_client(creds)
-        quota_hint = cc.format_sand_quota_hint(client.get_sand_usage(timeout_s=2.0)) or {"plan": "grok-bot"}
+        quota_hint = cc.format_sand_quota_hint(client.get_sand_usage(timeout_s=2.4, retry_transient=False)) or {"plan": "grok-bot"}
+        if data_dir is not None and creds.get("source") == "plugin_data_dir":
+            try:
+                cc.save_credentials(data_dir, creds, quota_hint=quota_hint)
+            except OSError:
+                pass
         return {
             "protocol_version": PROTOCOL_VERSION,
             "plugin_version": PLUGIN_VERSION,
@@ -565,7 +596,9 @@ def _execute_cloud(
         )
         try:
             quota_hint = cc.format_sand_quota_hint(client.get_sand_usage(timeout_s=5.0))
-        except cc.CloudError:
+            if data_dir is not None and quota_hint and creds.get("source") == "plugin_data_dir":
+                cc.save_credentials(data_dir, creds, quota_hint=quota_hint)
+        except (cc.CloudError, OSError):
             quota_hint = None
 
         composite_sid = f"{bot_id}::{session_id}"
@@ -998,7 +1031,9 @@ def _run_cli(args: list[str]) -> int:
         quota = None
         try:
             quota = cc.format_sand_quota_hint(client.get_sand_usage(timeout_s=10.0))
-        except cc.CloudError:
+            if quota:
+                cc.save_credentials(data_dir, res, quota_hint=quota)
+        except (cc.CloudError, OSError):
             pass
         print(f"Signed in as: {me.get('email') or me.get('userId') or me.get('authId')}")
         print(f"Credentials saved (0600): {saved_path}")
@@ -1015,6 +1050,11 @@ def _run_cli(args: list[str]) -> int:
         client = _make_cloud_client(creds)
         me = client.get_me(timeout_s=10.0)
         usage = cc.format_sand_quota_hint(client.get_sand_usage(timeout_s=10.0))
+        if usage and creds.get("source") == "plugin_data_dir":
+            try:
+                cc.save_credentials(data_dir, creds, quota_hint=usage)
+            except OSError:
+                pass
         box = client.ensure_sandbox(wake=False, timeout_s=10.0)
         print(
             json.dumps(

@@ -327,20 +327,50 @@ def load_saved_credentials(data_dir: pathlib.Path | None) -> dict[str, Any] | No
     return None
 
 
-def save_credentials(data_dir: pathlib.Path, creds: dict[str, Any]) -> pathlib.Path:
+def jwt_expiry_unix(token: str) -> int | None:
+    """Best-effort offline decode of a JWT payload's numeric ``exp`` claim (no signature verification)."""
+    parts = token.strip().split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        payload_b64 = parts[1] + "=" * (-len(parts[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64).decode("utf-8"))
+        exp = payload.get("exp") if isinstance(payload, dict) else None
+        return int(exp) if isinstance(exp, (int, float)) else None
+    except Exception:
+        return None
+
+
+def save_credentials(
+    data_dir: pathlib.Path,
+    creds: dict[str, Any],
+    *,
+    quota_hint: dict[str, Any] | None = None,
+) -> pathlib.Path:
     cred_path = data_dir / "credentials.json"
+    existing = load_saved_credentials(data_dir) or {}
     clean: dict[str, Any] = {
         "accessToken": str(creds["accessToken"]).strip(),
         "savedAt": int(time.time()),
     }
     if creds.get("refreshToken"):
         clean["refreshToken"] = str(creds["refreshToken"]).strip()
+    elif existing.get("refreshToken") and existing.get("accessToken") == clean["accessToken"]:
+        clean["refreshToken"] = str(existing["refreshToken"]).strip()
     if creds.get("selectedTeamId") is not None:
         clean["selectedTeamId"] = creds["selectedTeamId"]
     if creds.get("machineId"):
         clean["machineId"] = str(creds["machineId"]).strip()
+    elif existing.get("machineId"):
+        clean["machineId"] = str(existing["machineId"]).strip()
     else:
         clean["machineId"] = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
+    if quota_hint is not None:
+        clean["cachedQuotaHint"] = quota_hint
+        clean["quotaCachedAt"] = int(time.time())
+    elif existing.get("cachedQuotaHint") is not None and existing.get("accessToken") == clean["accessToken"]:
+        clean["cachedQuotaHint"] = existing["cachedQuotaHint"]
+        clean["quotaCachedAt"] = existing.get("quotaCachedAt")
     _write_json_private(cred_path, clean)
     return cred_path
 
@@ -352,58 +382,67 @@ def _http_json(
     headers: dict[str, str] | None = None,
     body: dict[str, Any] | None = None,
     timeout_s: float = 20.0,
+    retry_transient: bool = False,
 ) -> dict[str, Any]:
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
     opener = urllib.request.build_opener(_NoRedirectHandler())
-    try:
-        with opener.open(req, timeout=max(2.0, min(float(timeout_s), 180.0))) as resp:
-            raw = resp.read(MAX_JSON_BYTES + 1)
-            if len(raw) > MAX_JSON_BYTES:
-                raise CloudError("Response exceeded size cap", code="RESPONSE_TOO_LARGE", http_status=resp.status)
-            text = raw.decode("utf-8", errors="replace").strip()
-            if not text:
-                return {}
-            parsed = json.loads(text)
-            if not isinstance(parsed, dict):
-                raise CloudError("Expected JSON object response", code="NON_JSON_RESPONSE", http_status=resp.status)
-            return parsed
-    except urllib.error.HTTPError as exc:
-        retry_after = _retry_after_seconds(exc.headers)
-        detail = ""
-        raw_code = ""
+    attempts = 2 if retry_transient else 1
+    last_net_exc: Exception | None = None
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, data=data, headers=headers or {}, method=method)
         try:
-            err_body = exc.read(8192).decode("utf-8", errors="replace")
-            parsed_err = json.loads(err_body)
-            if isinstance(parsed_err, dict):
-                raw_code = str(parsed_err.get("code") or parsed_err.get("error") or "").strip()
-                detail = str(parsed_err.get("message") or raw_code or "")
-        except Exception:
-            pass
-        if exc.code in (401, 403):
-            code = "SIGN_IN_POLICY_VIOLATION" if raw_code == "sign_in_policy_violation" else "AUTH_EXPIRED"
+            with opener.open(req, timeout=max(2.0, min(float(timeout_s), 180.0))) as resp:
+                raw = resp.read(MAX_JSON_BYTES + 1)
+                if len(raw) > MAX_JSON_BYTES:
+                    raise CloudError("Response exceeded size cap", code="RESPONSE_TOO_LARGE", http_status=resp.status)
+                text = raw.decode("utf-8", errors="replace").strip()
+                if not text:
+                    return {}
+                parsed = json.loads(text)
+                if not isinstance(parsed, dict):
+                    raise CloudError("Expected JSON object response", code="NON_JSON_RESPONSE", http_status=resp.status)
+                return parsed
+        except urllib.error.HTTPError as exc:
+            retry_after = _retry_after_seconds(exc.headers)
+            detail = ""
+            raw_code = ""
+            try:
+                err_body = exc.read(8192).decode("utf-8", errors="replace")
+                parsed_err = json.loads(err_body)
+                if isinstance(parsed_err, dict):
+                    raw_code = str(parsed_err.get("code") or parsed_err.get("error") or "").strip()
+                    detail = str(parsed_err.get("message") or raw_code or "")
+            except Exception:
+                pass
+            if exc.code in (401, 403):
+                code = "SIGN_IN_POLICY_VIOLATION" if raw_code == "sign_in_policy_violation" else "AUTH_EXPIRED"
+                raise CloudError(
+                    f"Authentication rejected (HTTP {exc.code}){': ' + detail if detail else ''}",
+                    code=code,
+                    http_status=exc.code,
+                ) from exc
+            if exc.code == 429:
+                raise CloudError(
+                    f"Rate limited by Grok Bot upstream (HTTP 429){': ' + detail if detail else ''}",
+                    code="RATE_LIMITED",
+                    http_status=429,
+                    retry_after_sec=retry_after,
+                ) from exc
             raise CloudError(
-                f"Authentication rejected (HTTP {exc.code}){': ' + detail if detail else ''}",
-                code=code,
+                f"Upstream HTTP {exc.code}{': ' + detail if detail else ''}",
+                code=raw_code or "HTTP_ERROR",
                 http_status=exc.code,
-            ) from exc
-        if exc.code == 429:
-            raise CloudError(
-                f"Rate limited by Grok Bot upstream (HTTP 429){': ' + detail if detail else ''}",
-                code="RATE_LIMITED",
-                http_status=429,
                 retry_after_sec=retry_after,
             ) from exc
-        raise CloudError(
-            f"Upstream HTTP {exc.code}{': ' + detail if detail else ''}",
-            code=raw_code or "HTTP_ERROR",
-            http_status=exc.code,
-            retry_after_sec=retry_after,
-        ) from exc
-    except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
-        raise CloudError(f"Network error contacting Grok Bot upstream: {exc}", code="NETWORK_PROXY_ERROR") from exc
-    except json.JSONDecodeError as exc:
-        raise CloudError("Upstream returned invalid JSON", code="NON_JSON_RESPONSE") from exc
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+            last_net_exc = exc
+            if attempt + 1 < attempts:
+                time.sleep(0.25)
+                continue
+            raise CloudError(f"Network error contacting Grok Bot upstream: {exc}", code="NETWORK_PROXY_ERROR") from exc
+        except json.JSONDecodeError as exc:
+            raise CloudError("Upstream returned invalid JSON", code="NON_JSON_RESPONSE") from exc
+    raise CloudError(f"Network error contacting Grok Bot upstream: {last_net_exc}", code="NETWORK_PROXY_ERROR")
 
 
 def poll_login_once(api_origin: str, flow_uuid: str, verifier: str, *, timeout_s: float = 10.0) -> dict[str, Any]:
@@ -587,18 +626,39 @@ class GrokBotCloudClient:
             content_type=content_type,
         )
 
-    def rpc(self, service: str, method: str, body: dict[str, Any], *, timeout_s: float = 20.0) -> dict[str, Any]:
+    def rpc(
+        self,
+        service: str,
+        method: str,
+        body: dict[str, Any],
+        *,
+        timeout_s: float = 20.0,
+        retry_transient: bool = False,
+    ) -> dict[str, Any]:
         url = f"{self.api_origin}/aiserver.v1.{service}/{method}"
-        return _http_json(url, method="POST", headers=self._headers(), body=body, timeout_s=timeout_s)
+        return _http_json(
+            url,
+            method="POST",
+            headers=self._headers(),
+            body=body,
+            timeout_s=timeout_s,
+            retry_transient=retry_transient,
+        )
 
     def get_me(self, *, timeout_s: float = 10.0) -> dict[str, Any]:
-        data = self.rpc("DashboardService", "GetMe", {}, timeout_s=timeout_s)
+        data = self.rpc("DashboardService", "GetMe", {}, timeout_s=timeout_s, retry_transient=True)
         if not (data.get("authId") or data.get("userId") or data.get("email")):
             raise CloudError("Invalid GetMe response", code="AUTH_EXPIRED")
         return data
 
-    def get_sand_usage(self, *, timeout_s: float = 10.0) -> dict[str, Any]:
-        return self.rpc("DashboardService", "GetSandUsageStatus", {}, timeout_s=timeout_s)
+    def get_sand_usage(self, *, timeout_s: float = 10.0, retry_transient: bool = True) -> dict[str, Any]:
+        return self.rpc(
+            "DashboardService",
+            "GetSandUsageStatus",
+            {},
+            timeout_s=timeout_s,
+            retry_transient=retry_transient,
+        )
 
     def ensure_sandbox(self, *, wake: bool = False, timeout_s: float = 15.0) -> dict[str, Any]:
         data = self.rpc(
@@ -606,6 +666,7 @@ class GrokBotCloudClient:
             "EnsureSandBox",
             {"wake": bool(wake), "supportsAsleepBox": True},
             timeout_s=timeout_s,
+            retry_transient=not wake,
         )
         raw_state = data.get("runState")
         return {
@@ -619,6 +680,7 @@ class GrokBotCloudClient:
             "ListGrokBotAgents",
             {"includeTeamAgents": bool(include_team_agents)},
             timeout_s=timeout_s,
+            retry_transient=True,
         )
         agents = data.get("agents")
         if not isinstance(agents, list):
