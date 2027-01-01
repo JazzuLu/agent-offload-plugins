@@ -1,433 +1,1054 @@
 #!/usr/bin/env python3
-"""official/grok-bot — Tier-2 stdio-rpc connector for compliant xAI/Grok Bot deep research.
+"""Tier-2 stdio JSON-RPC 2.0 Personal Agent connector for real Grok Bot (sand).
 
-Security & compliance invariants:
-- Pure Python 3.10+ stdlib (zero third-party packages, zero cookie scraping).
-- Calls official xAI Responses API (`https://api.x.ai/v1/responses`) with
-  server-side `web_search` and `x_search` tools.
-- Never echoes `XAI_API_KEY` or raw authorization headers in output, logs, or errors.
-- Returns honest `needs_input(kind="auth_login")` with `https://console.x.ai/`
-  when credentials are absent or rejected (HTTP 401/403).
-- Persists lightweight session checkpoints strictly inside `AO_PLUGIN_DATA_DIR`.
+Supports three modes (zero third-party private credential scraping, 100% Python stdlib):
+- Mode A (cloud): Independent browser PKCE login stored strictly in
+  ``AO_PLUGIN_DATA_DIR/credentials.json`` (0600) + ``GrokBotService`` JSON-over-Connect
+  streaming + ``DashboardService/GetSandUsageStatus`` independent weekly quota.
+- Mode B (gateway): Explicit ``GROKBOT_GATEWAY_URL`` + ``SAND_GATEWAY_TOKEN`` for a
+  running Grok Bot ``sand-host`` HTTP gateway (local / Tailnet).
+- Mode C (webhook): Official Grok Bot Routine Webhook (``GROK_BOT_WEBHOOK_URL`` +
+  ``GROK_BOT_WEBHOOK_KEY``) or synchronous callback bridge (``GROK_BOT_BRIDGE_URL``).
+
+Also provides human-friendly CLI subcommands when run directly with arguments:
+  python3 server.py login [--no-open]
+  python3 server.py status
+  python3 server.py bots
 """
 
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 import pathlib
+import re
 import secrets
 import sys
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
+import webbrowser
 from typing import Any
 
+# Ensure sibling modules resolve cleanly regardless of cwd.
+_PLUGIN_DIR = pathlib.Path(__file__).resolve().parent
+if str(_PLUGIN_DIR) not in sys.path:
+    sys.path.insert(0, str(_PLUGIN_DIR))
+
+import cloud_client as cc  # noqa: E402
+import gateway_client as gc  # noqa: E402
+
 PROTOCOL_VERSION = "2.0"
-DEFAULT_API_BASE = "https://api.x.ai/v1"
-DEFAULT_MODEL = "grok-4"
-FAST_MODEL = "grok-4-fast-non-reasoning"
-AUTH_ACTION_URL = "https://console.x.ai/"
-MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB
+PLUGIN_VERSION = "0.2.0"
+MAX_LINE_BYTES = 4 * 1024 * 1024
+_TARGET_ID_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_VALID_MODES = frozenset({"auto", "cloud", "gateway", "webhook"})
+
+
+class _RpcTypedError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        rpc_code: int = -32000,
+        ao_code: str = "TRANSIENT_ERROR",
+        category: str = "transient",
+        retry_after_sec: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.rpc_code = rpc_code
+        self.ao_code = ao_code
+        self.category = category
+        self.retry_after_sec = retry_after_sec
 
 
 def _send(obj: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
     sys.stdout.flush()
 
 
-def _send_error(rid: Any, code: int, message: str, *, category: str = "internal") -> None:
-    _send(
-        {
-            "jsonrpc": "2.0",
-            "id": rid,
-            "error": {
-                "code": code,
-                "message": message,
-                "data": {"category": category},
-            },
+def _data_dir() -> pathlib.Path | None:
+    raw = os.environ.get("AO_PLUGIN_DATA_DIR", "").strip()
+    if raw:
+        return pathlib.Path(raw)
+    return None
+
+
+def _cli_data_dir() -> pathlib.Path:
+    existing = _data_dir()
+    if existing is not None:
+        return existing
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = pathlib.Path(xdg) if xdg else (pathlib.Path.home() / ".local" / "state")
+    return base / "agent-offload" / "plugin-data" / "official~grok-bot"
+
+
+def _utc_iso_after(seconds: int) -> str:
+    dt = _dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=seconds)
+    return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _select_mode() -> str:
+    raw = os.environ.get("GROK_BOT_MODE", "auto").strip().lower() or "auto"
+    if raw in ("cloud", "gateway", "webhook"):
+        return raw
+    if os.environ.get("GROKBOT_GATEWAY_URL", "").strip() and os.environ.get("SAND_GATEWAY_TOKEN", "").strip():
+        return "gateway"
+    if os.environ.get("GROK_BOT_WEBHOOK_URL", "").strip() or os.environ.get("GROK_BOT_BRIDGE_URL", "").strip():
+        return "webhook"
+    return "cloud"
+
+
+def _cloud_credentials(data_dir: pathlib.Path | None) -> dict[str, Any] | None:
+    env_tok = os.environ.get("GROK_BOT_ACCESS_TOKEN", "").strip()
+    if env_tok:
+        return {
+            "accessToken": env_tok,
+            "refreshToken": os.environ.get("GROK_BOT_REFRESH_TOKEN", "").strip() or None,
+            "selectedTeamId": os.environ.get("GROK_BOT_TEAM_ID", "").strip() or None,
+            "machineId": None,
+            "source": "env",
         }
+    saved = cc.load_saved_credentials(data_dir)
+    if saved:
+        saved["source"] = "plugin_data_dir"
+        return saved
+    return None
+
+
+def _make_cloud_client(creds: dict[str, Any]) -> cc.GrokBotCloudClient:
+    origin = cc.validate_api_origin(os.environ.get("GROK_BOT_API_ORIGIN"))
+    version = os.environ.get("GROK_BOT_CLIENT_VERSION", cc.DEFAULT_CLIENT_VERSION).strip() or cc.DEFAULT_CLIENT_VERSION
+    team_id = os.environ.get("GROK_BOT_TEAM_ID", "").strip() or creds.get("selectedTeamId")
+    return cc.GrokBotCloudClient(
+        access_token=str(creds["accessToken"]),
+        api_origin=origin,
+        client_version=version,
+        machine_id=creds.get("machineId"),
+        team_id=team_id,
     )
 
 
-def _api_key() -> str:
-    return (os.environ.get("XAI_API_KEY") or "").strip()
+def _target_id_for_bot(bot_id: str) -> str:
+    cleaned = _TARGET_ID_SAFE_RE.sub("-", bot_id.strip())
+    return f"bot.{cleaned}"[:80]
 
 
-def _validate_api_base(raw_base: str) -> str:
-    base = (raw_base or DEFAULT_API_BASE).strip().rstrip("/")
-    parsed = urllib.parse.urlparse(base)
-    if parsed.username or parsed.password:
-        raise ValueError("GROK_BOT_API_BASE must not contain embedded credentials")
-    scheme = (parsed.scheme or "").lower()
-    host = (parsed.hostname or "").lower()
-    if scheme == "https":
-        if not host:
-            raise ValueError("GROK_BOT_API_BASE missing hostname")
-        return base
-    if scheme == "http" and host in ("127.0.0.1", "::1", "localhost"):
-        return base
-    raise ValueError(f"GROK_BOT_API_BASE must use https:// (or loopback http:// for local tests): {base!r}")
+_PENDING_TTL_BY_KIND = {"pkce_login": 900, "watch_pending": 3600}
 
 
-def _data_dir() -> pathlib.Path | None:
-    raw = (os.environ.get("AO_PLUGIN_DATA_DIR") or "").strip()
-    if not raw:
+def _pending_file(data_dir: pathlib.Path, token: str) -> pathlib.Path | None:
+    safe_tok = re.sub(r"[^a-fA-F0-9]", "", token)
+    if len(safe_tok) < 16:
         return None
-    p = pathlib.Path(raw).expanduser().resolve()
-    p.mkdir(parents=True, exist_ok=True)
-    return p
+    return data_dir / f"pending_{safe_tok}.json"
 
 
-def _save_session_record(remote_session_id: str, meta: dict[str, Any]) -> None:
-    ddir = _data_dir()
-    if ddir is None or not remote_session_id:
+def _save_pending_state(data_dir: pathlib.Path | None, token: str, state: dict[str, Any]) -> None:
+    if data_dir is None:
         return
-    sfile = ddir / "sessions.json"
+    p = _pending_file(data_dir, token)
+    if p is None:
+        return
     try:
-        existing = json.loads(sfile.read_text(encoding="utf-8")) if sfile.is_file() else {}
-        if not isinstance(existing, dict):
-            existing = {}
-    except Exception:
-        existing = {}
-    existing[remote_session_id] = {**meta, "updated_at": int(time.time())}
-    # Keep recent 100 sessions bounded
-    if len(existing) > 100:
-        ordered = sorted(existing.items(), key=lambda kv: int((kv[1] or {}).get("updated_at") or 0))
-        existing = dict(ordered[-100:])
-    tmp = ddir / f".sessions.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, sfile)
+        cc._write_json_private(p, state)
+    except OSError:
+        pass
 
 
-def _target_spec(target: str) -> tuple[str, list[dict[str, Any]]]:
-    override_model = (os.environ.get("GROK_BOT_MODEL") or "").strip()
-    t = (target or "default").strip().lower()
-    if t in ("grok-fast", "fast"):
-        return override_model or FAST_MODEL, [{"type": "web_search"}, {"type": "x_search"}]
-    if t in ("grok-x-search", "x-search"):
-        return override_model or DEFAULT_MODEL, [{"type": "x_search"}]
-    return override_model or DEFAULT_MODEL, [{"type": "web_search"}, {"type": "x_search"}]
+def _load_pending_state(data_dir: pathlib.Path | None, token: str) -> dict[str, Any] | None:
+    if data_dir is None or not token:
+        return None
+    p = _pending_file(data_dir, token)
+    if p is None or not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        kind = str(data.get("kind") or "")
+        ttl = _PENDING_TTL_BY_KIND.get(kind, 900)
+        created_at = int(data.get("created_at") or 0)
+        if created_at <= 0 or (time.time() - created_at) > ttl:
+            p.unlink(missing_ok=True)
+            return None
+        return data
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
 
 
-def _auth_needs_input(run_id: str, remote_session_id: str | None, reason: str) -> dict[str, Any]:
+def _delete_pending_state(data_dir: pathlib.Path | None, token: str) -> None:
+    if data_dir is None or not token:
+        return
+    p = _pending_file(data_dir, token)
+    if p is None:
+        return
+    try:
+        p.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _record_session(data_dir: pathlib.Path | None, remote_session_id: str, meta: dict[str, Any]) -> None:
+    if data_dir is None or not remote_session_id:
+        return
+    sess_file = data_dir / "sessions.json"
+    sessions: dict[str, Any] = {}
+    if sess_file.is_file():
+        try:
+            loaded = json.loads(sess_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                sessions = loaded
+        except (OSError, json.JSONDecodeError):
+            sessions = {}
+    sessions[remote_session_id] = {**meta, "updated_at": int(time.time())}
+    if len(sessions) > 64:
+        for old_key in sorted(sessions, key=lambda k: int((sessions[k] or {}).get("updated_at") or 0))[:-64]:
+            sessions.pop(old_key, None)
+    try:
+        cc._write_json_private(sess_file, sessions)
+    except OSError:
+        pass
+
+
+def _needs_pkce_login(
+    *,
+    data_dir: pathlib.Path | None,
+    original_params: dict[str, Any] | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
+    flow = cc.create_login_flow()
+    checkpoint = secrets.token_hex(16)
+    _save_pending_state(
+        data_dir,
+        checkpoint,
+        {
+            "kind": "pkce_login",
+            "uuid": flow["uuid"],
+            "verifier": flow["verifier"],
+            "original_params": original_params or {},
+            "created_at": int(time.time()),
+        },
+    )
+    msg = (
+        reason
+        or "Sign in to Grok Bot via browser PKCE (creates an isolated token in AO_PLUGIN_DATA_DIR without touching your desktop app), then resume with --confirmed."
+    )
     return {
         "status": "needs_input",
         "input_request": {
             "kind": "auth_login",
-            "prompt": reason,
-            "action_url": AUTH_ACTION_URL,
-            "checkpoint_token": secrets.token_hex(16),
+            "prompt": msg,
+            "choices": [],
+            "action_url": flow["login_url"],
+            "expires_at": _utc_iso_after(900),
         },
-        "remote_session_id": remote_session_id or f"grok-bot-pending-{run_id}",
+        "remote_session_id": f"grok-bot-auth-{checkpoint[:12]}",
+        "checkpoint_token": checkpoint,
     }
 
 
-def _extract_text_and_citations(payload: dict[str, Any]) -> tuple[str, list[dict[str, str]]]:
-    texts: list[str] = []
-    citations: list[dict[str, str]] = []
-    seen_urls: set[str] = set()
-
-    def _add_cit(url: str, title: str = "") -> None:
-        u = url.strip()
-        if not u or u in seen_urls or not (u.startswith("https://") or u.startswith("http://")):
-            return
-        seen_urls.add(u)
-        citations.append({"title": (title or u).strip()[:180], "url": u})
-
-    if isinstance(payload.get("output_text"), str) and payload["output_text"].strip():
-        texts.append(payload["output_text"].strip())
-
-    output = payload.get("output")
-    if isinstance(output, list):
-        for item in output:
-            if not isinstance(item, dict):
-                continue
-            content = item.get("content")
-            if isinstance(content, list):
-                for part in content:
-                    if not isinstance(part, dict):
-                        continue
-                    txt = part.get("text")
-                    if isinstance(txt, str) and txt.strip() and not texts:
-                        texts.append(txt.strip())
-                    anns = part.get("annotations")
-                    if isinstance(anns, list):
-                        for ann in anns:
-                            if isinstance(ann, dict):
-                                url = str(ann.get("url") or (ann.get("url_citation") or {}).get("url") or "")
-                                title = str(ann.get("title") or (ann.get("url_citation") or {}).get("title") or "")
-                                if url:
-                                    _add_cit(url, title)
-
-    top_cits = payload.get("citations")
-    if isinstance(top_cits, list):
-        for entry in top_cits:
-            if isinstance(entry, str):
-                _add_cit(entry)
-            elif isinstance(entry, dict) and isinstance(entry.get("url"), str):
-                _add_cit(entry["url"], str(entry.get("title") or ""))
-
-    body = "\n\n".join(texts).strip()
-    if citations:
-        cit_lines = ["", "### Sources", *[f"- [{c['title']}]({c['url']})" for c in citations[:20]]]
-        if "### Sources" not in body:
-            body = (body + "\n" + "\n".join(cit_lines)).strip()
-    return body, citations
+def _map_cloud_error(exc: cc.CloudError, *, data_dir: pathlib.Path | None, params: dict[str, Any]) -> dict[str, Any] | None:
+    if exc.code in ("AUTH_EXPIRED", "SIGN_IN_POLICY_VIOLATION"):
+        return _needs_pkce_login(
+            data_dir=data_dir,
+            original_params=params,
+            reason=f"Grok Bot authentication expired or rejected ({exc.code}). Open the browser login link, then resume with --confirmed.",
+        )
+    if exc.code == "RATE_LIMITED":
+        raise _RpcTypedError(
+            str(exc),
+            rpc_code=-32021,
+            ao_code="RATE_LIMITED",
+            category="availability",
+            retry_after_sec=exc.retry_after_sec,
+        ) from exc
+    if exc.code == "NETWORK_PROXY_ERROR":
+        raise _RpcTypedError(
+            str(exc),
+            rpc_code=-32030,
+            ao_code="NETWORK_PROXY_ERROR",
+            category="availability",
+        ) from exc
+    raise _RpcTypedError(str(exc), rpc_code=-32000, ao_code=exc.code or "RPC_FAILED", category="transient") from exc
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        raise urllib.error.HTTPError(req.full_url, code, f"Refusing HTTP redirect ({code})", headers, fp)
+def _resolve_bot_for_target(
+    bots: list[dict[str, Any]],
+    target: str,
+    remote_session_id: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Select target Grok Bot and session_id from discovered roster."""
+    non_rooms = [b for b in bots if not b.get("is_room")]
+    pool = non_rooms or bots
+    if not pool:
+        raise _RpcTypedError("No Grok Bot agents found on this account.", rpc_code=-32000, ao_code="NO_BOTS_FOUND", category="transient")
+
+    parsed_bot_id = ""
+    parsed_session_id = ""
+    if remote_session_id and "::" in remote_session_id and not remote_session_id.startswith("grok-bot-"):
+        parsed_bot_id, parsed_session_id = remote_session_id.split("::", 1)
+
+    desired = target.strip()
+    if parsed_bot_id:
+        for b in bots:
+            if b["id"] == parsed_bot_id:
+                return b, parsed_session_id or str(b.get("session_id") or "")
+
+    if desired and desired != "default":
+        bare = desired[4:] if desired.startswith("bot.") else desired
+        for b in bots:
+            if b["id"] == bare or _target_id_for_bot(b["id"]) == desired or b.get("name", "").lower() == bare.lower():
+                return b, str(b.get("session_id") or "")
+
+    default_env = os.environ.get("GROK_BOT_DEFAULT_ID", "").strip()
+    if default_env:
+        for b in bots:
+            if b["id"] == default_env or b.get("name", "").lower() == default_env.lower():
+                return b, str(b.get("session_id") or "")
+
+    chosen = pool[0]
+    return chosen, str(chosen.get("session_id") or "")
 
 
-def _call_xai_responses(
-    *,
-    prompt: str,
-    model: str,
-    tools: list[dict[str, Any]],
-    previous_response_id: str | None,
-    timeout_s: float,
-) -> dict[str, Any]:
-    key = _api_key()
-    base = _validate_api_base(os.environ.get("GROK_BOT_API_BASE") or DEFAULT_API_BASE)
-    url = base if base.endswith("/responses") else f"{base}/responses"
-    body: dict[str, Any] = {
-        "model": model,
-        "input": prompt,
-        "tools": tools,
-    }
-    if previous_response_id and not previous_response_id.startswith("grok-bot-pending-"):
-        body["previous_response_id"] = previous_response_id
+def _handle_handshake(params: dict[str, Any]) -> dict[str, Any]:
+    del params
+    mode = _select_mode()
+    data_dir = _data_dir()
+    hints: list[str] = []
+    quota_hint: dict[str, Any] | None = None
 
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "User-Agent": "agent-offload-grok-bot/0.1.0",
-        },
-    )
-    opener = urllib.request.build_opener(_NoRedirectHandler())
-    with opener.open(req, timeout=max(3.0, min(timeout_s, 180.0))) as resp:
-        raw = resp.read(MAX_RESPONSE_BYTES + 1)
-        if len(raw) > MAX_RESPONSE_BYTES:
-            raise RuntimeError("xAI response exceeded 4 MiB safety cap")
-        return json.loads(raw.decode("utf-8"))
+    if mode == "gateway":
+        url_raw = os.environ.get("GROKBOT_GATEWAY_URL", "").strip()
+        tok = os.environ.get("SAND_GATEWAY_TOKEN", "").strip()
+        if not url_raw or not tok:
+            return {
+                "protocol_version": PROTOCOL_VERSION,
+                "plugin_version": PLUGIN_VERSION,
+                "capabilities": ["web_research", "async_jobs", "needs_input_resume", "multi_turn_session", "attachments", "quota_hint"],
+                "auth_status": "needs_login",
+                "doctor": {"ok": False, "hints": ["Set GROKBOT_GATEWAY_URL and SAND_GATEWAY_TOKEN for Mode B (sand-host gateway)."]},
+                "quota_hint": None,
+            }
+        try:
+            gw = gc.SandGatewayClient(base_url=url_raw, token=tok)
+            h = gw.health(timeout_s=2.0)
+            ok = bool(h.get("ok", True))
+            if not ok:
+                hints.append("Grok Bot sand-host gateway /health reported not ok.")
+            return {
+                "protocol_version": PROTOCOL_VERSION,
+                "plugin_version": PLUGIN_VERSION,
+                "capabilities": ["web_research", "async_jobs", "needs_input_resume", "multi_turn_session", "attachments", "quota_hint"],
+                "auth_status": "authenticated" if ok else "needs_login",
+                "doctor": {"ok": ok, "hints": hints},
+                "quota_hint": {"plan": "grok-bot-gateway"},
+            }
+        except Exception as exc:
+            return {
+                "protocol_version": PROTOCOL_VERSION,
+                "plugin_version": PLUGIN_VERSION,
+                "capabilities": ["web_research", "async_jobs", "needs_input_resume", "multi_turn_session", "attachments", "quota_hint"],
+                "auth_status": "needs_login",
+                "doctor": {"ok": False, "hints": [f"sand-host gateway unreachable: {exc}"]},
+                "quota_hint": None,
+            }
 
+    if mode == "webhook":
+        wh_url = os.environ.get("GROK_BOT_WEBHOOK_URL", "").strip()
+        br_url = os.environ.get("GROK_BOT_BRIDGE_URL", "").strip()
+        try:
+            gc.RoutineWebhookClient(
+                webhook_url=wh_url or None,
+                webhook_key=os.environ.get("GROK_BOT_WEBHOOK_KEY", "").strip() or None,
+                bridge_url=br_url or None,
+                bridge_key=os.environ.get("GROK_BOT_BRIDGE_KEY", "").strip() or None,
+            )
+            return {
+                "protocol_version": PROTOCOL_VERSION,
+                "plugin_version": PLUGIN_VERSION,
+                "capabilities": ["web_research", "async_jobs", "needs_input_resume", "multi_turn_session", "attachments", "quota_hint"],
+                "auth_status": "authenticated",
+                "doctor": {"ok": True, "hints": []},
+                "quota_hint": {"plan": "grok-bot-routine-webhook"},
+            }
+        except Exception as exc:
+            return {
+                "protocol_version": PROTOCOL_VERSION,
+                "plugin_version": PLUGIN_VERSION,
+                "capabilities": ["web_research", "async_jobs", "needs_input_resume", "multi_turn_session", "attachments", "quota_hint"],
+                "auth_status": "needs_login",
+                "doctor": {"ok": False, "hints": [str(exc)]},
+                "quota_hint": None,
+            }
 
-def _handle_handshake() -> dict[str, Any]:
-    has_key = bool(_api_key())
-    if has_key:
+    # Mode A: cloud
+    creds = _cloud_credentials(data_dir)
+    if not creds:
         return {
             "protocol_version": PROTOCOL_VERSION,
-            "auth_status": "authenticated",
-            "capabilities": [
-                "web_research",
-                "async_jobs",
-                "needs_input_resume",
-                "multi_turn_session",
-                "attachments",
-                "quota_hint",
-            ],
-            "quota_hint": {"billing_mode": "subscription", "provider": "xai"},
+            "plugin_version": PLUGIN_VERSION,
+            "capabilities": ["web_research", "async_jobs", "needs_input_resume", "multi_turn_session", "attachments", "quota_hint"],
+            "auth_status": "needs_login",
             "doctor": {
-                "ok": True,
-                "hints": ["XAI_API_KEY configured; official xAI Responses API (web_search + x_search) ready."],
+                "ok": False,
+                "hints": [
+                    "Run `python3 plugins/grok-bot/server.py login` (browser PKCE) or dispatch a job to receive an interactive auth_login link; alternatively set GROKBOT_GATEWAY_URL+SAND_GATEWAY_TOKEN or GROK_BOT_WEBHOOK_URL+GROK_BOT_WEBHOOK_KEY."
+                ],
             },
+            "quota_hint": None,
         }
-    return {
-        "protocol_version": PROTOCOL_VERSION,
-        "auth_status": "needs_login",
-        "capabilities": [
-            "web_research",
-            "async_jobs",
-            "needs_input_resume",
-            "multi_turn_session",
-            "attachments",
-            "quota_hint",
-        ],
-        "quota_hint": None,
-        "doctor": {
-            "ok": False,
-            "hints": [
-                "XAI_API_KEY is not set. Create an API key at https://console.x.ai/ and export XAI_API_KEY."
-            ],
-        },
-    }
+
+    try:
+        # Single fast authenticated probe (<= 2.0s total budget, well under Spec 01 3s handshake cap)
+        client = _make_cloud_client(creds)
+        quota_hint = cc.format_sand_quota_hint(client.get_sand_usage(timeout_s=2.0)) or {"plan": "grok-bot"}
+        return {
+            "protocol_version": PROTOCOL_VERSION,
+            "plugin_version": PLUGIN_VERSION,
+            "capabilities": ["web_research", "async_jobs", "needs_input_resume", "multi_turn_session", "attachments", "quota_hint"],
+            "auth_status": "authenticated",
+            "doctor": {"ok": True, "hints": []},
+            "quota_hint": quota_hint,
+        }
+    except cc.CloudError as exc:
+        if exc.code in ("AUTH_EXPIRED", "SIGN_IN_POLICY_VIOLATION"):
+            return {
+                "protocol_version": PROTOCOL_VERSION,
+                "plugin_version": PLUGIN_VERSION,
+                "capabilities": ["web_research", "async_jobs", "needs_input_resume", "multi_turn_session", "attachments", "quota_hint"],
+                "auth_status": "expired",
+                "doctor": {"ok": False, "hints": ["Saved Grok Bot token expired; re-login via browser PKCE."]},
+                "quota_hint": None,
+            }
+        # Probe failed (network/timeout): do not claim authenticated when unverified
+        return {
+            "protocol_version": PROTOCOL_VERSION,
+            "plugin_version": PLUGIN_VERSION,
+            "capabilities": ["web_research", "async_jobs", "needs_input_resume", "multi_turn_session", "attachments", "quota_hint"],
+            "auth_status": "needs_login",
+            "doctor": {"ok": False, "hints": [f"Grok Bot upstream probe failed (credentials unverified): {exc}"]},
+            "quota_hint": None,
+        }
+    except ValueError as exc:
+        return {
+            "protocol_version": PROTOCOL_VERSION,
+            "plugin_version": PLUGIN_VERSION,
+            "capabilities": ["web_research", "async_jobs", "needs_input_resume", "multi_turn_session", "attachments", "quota_hint"],
+            "auth_status": "needs_login",
+            "doctor": {"ok": False, "hints": [str(exc)]},
+            "quota_hint": None,
+        }
 
 
 def _handle_discover() -> dict[str, Any]:
-    return {
-        "targets": [
-            {
-                "id": "default",
-                "label": "Grok Bot Deep Research (Web + X Search)",
-                "billing_hint": "subscription",
-                "quota_isolation": "independent_consumer",
-                "resolved_model_observable": True,
-            },
-            {
-                "id": "grok-fast",
-                "label": "Grok Bot Fast Lookup (Web + X Search)",
-                "billing_hint": "subscription",
-                "quota_isolation": "independent_consumer",
-                "resolved_model_observable": True,
-            },
-            {
-                "id": "grok-x-search",
-                "label": "Grok Bot X/Twitter Deep Search",
-                "billing_hint": "subscription",
-                "quota_isolation": "independent_consumer",
-                "resolved_model_observable": True,
-            },
-        ]
-    }
-
-
-def _execute_research(
-    *,
-    run_id: str,
-    target: str,
-    prompt: str,
-    remote_session_id: str | None,
-    timeout_s: float,
-) -> dict[str, Any]:
-    _send(
+    mode = _select_mode()
+    targets: list[dict[str, Any]] = [
         {
-            "jsonrpc": "2.0",
-            "method": "plugin/progress",
-            "params": {
-                "run_id": run_id,
-                "phase": "running",
-                "percent": 20,
-                "message": f"Preparing Grok Bot research ({target})",
-            },
+            "id": "default",
+            "label": "Grok Bot (Default Cloud Computer Teammate)",
+            "billing_hint": "subscription",
+            "quota_isolation": "independent_consumer",
+            "resolved_model_observable": False,
         }
-    )
+    ]
+    if mode == "gateway":
+        url_raw = os.environ.get("GROKBOT_GATEWAY_URL", "").strip()
+        tok = os.environ.get("SAND_GATEWAY_TOKEN", "").strip()
+        if url_raw and tok:
+            try:
+                gw = gc.SandGatewayClient(base_url=url_raw, token=tok)
+                for bot in gw.list_agents(timeout_s=4.0):
+                    if bot.get("is_room"):
+                        continue
+                    targets.append(
+                        {
+                            "id": _target_id_for_bot(bot["id"]),
+                            "label": f"Grok Bot (Gateway) · {bot['name']}",
+                            "billing_hint": "subscription",
+                            "quota_isolation": "independent_consumer",
+                            "resolved_model_observable": False,
+                        }
+                    )
+            except Exception:
+                pass
+        return {"targets": targets}
 
-    if not _api_key():
-        return _auth_needs_input(
-            run_id,
-            remote_session_id,
-            "XAI_API_KEY is not configured. Create a key at https://console.x.ai/, export XAI_API_KEY, and resume this job.",
+    if mode == "webhook":
+        targets.append(
+            {
+                "id": "webhook-routine",
+                "label": "Grok Bot (Official Routine Webhook)",
+                "billing_hint": "subscription",
+                "quota_isolation": "independent_consumer",
+                "resolved_model_observable": False,
+            }
+        )
+        return {"targets": targets}
+
+    creds = _cloud_credentials(_data_dir())
+    if creds:
+        try:
+            client = _make_cloud_client(creds)
+            for bot in client.list_bots(timeout_s=4.0):
+                if bot.get("is_room"):
+                    continue
+                targets.append(
+                    {
+                        "id": _target_id_for_bot(bot["id"]),
+                        "label": f"Grok Bot · {bot['name']}",
+                        "billing_hint": "subscription",
+                        "quota_isolation": "independent_consumer",
+                        "resolved_model_observable": False,
+                    }
+                )
+        except Exception:
+            pass
+    return {"targets": targets}
+
+
+def _emit_progress(run_id: str, phase: str, percent: int, message: str, partial_text: str = "") -> None:
+    payload: dict[str, Any] = {
+        "run_id": run_id,
+        "phase": phase,
+        "percent": max(0, min(100, int(percent))),
+        "message": message,
+    }
+    if partial_text:
+        payload["partial_text"] = partial_text
+    _send({"jsonrpc": "2.0", "method": "plugin/progress", "params": payload})
+
+
+def _execute_cloud(
+    params: dict[str, Any],
+    *,
+    prompt: str,
+    creds: dict[str, Any],
+    data_dir: pathlib.Path | None,
+) -> dict[str, Any]:
+    run_id = str(params.get("run_id") or "grok-bot-run")
+    target = str(params.get("target") or "default").strip() or "default"
+    remote_session_id = str(params.get("remote_session_id") or "").strip() or None
+    timeout_s = max(5.0, min(float(params.get("timeout_s") or 120.0), 180.0))
+    wake_box = os.environ.get("GROK_BOT_WAKE_SANDBOX", "1").strip().lower() not in ("0", "false", "no")
+
+    try:
+        client = _make_cloud_client(creds)
+    except ValueError as exc:
+        raise _RpcTypedError(str(exc), rpc_code=-32602, ao_code="CONFIG_ERROR", category="validation") from exc
+
+    try:
+        _emit_progress(run_id, "discover", 10, "Loading Grok Bot roster")
+        bots = client.list_bots(timeout_s=min(15.0, timeout_s))
+        bot, session_id = _resolve_bot_for_target(bots, target, remote_session_id)
+        bot_id = bot["id"]
+
+        if wake_box:
+            try:
+                box = client.ensure_sandbox(wake=True, timeout_s=10.0)
+                _emit_progress(run_id, "sandbox", 20, f"Cloud sandbox state: {box['run_state']}")
+            except cc.CloudError:
+                pass
+
+        # Capture tail cursor BEFORE sending to avoid missing fast replies.
+        tail = client.list_transcript(bot_id=bot_id, session_id=session_id, limit=1, timeout_s=10.0)
+        _emit_progress(run_id, "dispatch", 30, f"Sending task to Grok Bot '{bot['name']}'")
+        sent = client.send_message(bot_id=bot_id, text=prompt, session_id=session_id, timeout_s=15.0)
+
+        watch = client.watch_reply(
+            bot_id=bot_id,
+            session_id=session_id,
+            generation=tail["generation"],
+            after_updated_seq=tail["after_updated_seq"],
+            sent_message_id=sent["message_id"],
+            timeout_s=max(5.0, timeout_s - 10.0),
+            on_progress=lambda phase, pct, msg, pt: _emit_progress(run_id, phase, pct, msg, pt),
+        )
+        try:
+            quota_hint = cc.format_sand_quota_hint(client.get_sand_usage(timeout_s=5.0))
+        except cc.CloudError:
+            quota_hint = None
+
+        composite_sid = f"{bot_id}::{session_id}"
+        _record_session(
+            data_dir,
+            composite_sid,
+            {
+                "mode": "cloud",
+                "bot_id": bot_id,
+                "bot_name": bot["name"],
+                "session_id": session_id,
+                "generation": watch["generation"],
+                "after_updated_seq": watch["after_updated_seq"],
+                "last_message_id": sent["message_id"],
+            },
         )
 
-    if not prompt.strip():
+        if not watch["completed"]:
+            checkpoint = secrets.token_hex(16)
+            _save_pending_state(
+                data_dir,
+                checkpoint,
+                {
+                    "kind": "watch_pending",
+                    "bot_id": bot_id,
+                    "bot_name": bot["name"],
+                    "session_id": session_id,
+                    "generation": watch["generation"],
+                    "after_updated_seq": watch["after_updated_seq"],
+                    "sent_message_id": sent["message_id"],
+                    "partial_text": watch["text"],
+                    "created_at": int(time.time()),
+                },
+            )
+            return {
+                "status": "needs_input",
+                "input_request": {
+                    "kind": "clarification",
+                    "prompt": (
+                        f"Grok Bot '{bot['name']}' accepted the task (delivery={sent['delivery']}) "
+                        "and is still working in its cloud computer. Resume this job to collect its final reply."
+                    ),
+                    "choices": ["collect"],
+                    "action_url": None,
+                    "expires_at": _utc_iso_after(3600),
+                },
+                "remote_session_id": composite_sid,
+                "checkpoint_token": checkpoint,
+            }
+
+        return {
+            "status": "completed",
+            "brief_markdown": watch["text"],
+            "citations": [],
+            "artifacts": [],
+            "remote_session_id": composite_sid,
+            "usage": {
+                "billing_mode": "subscription",
+                "tokens_in": None,
+                "tokens_out": None,
+                "estimated_usd": None,
+                "served_model": f"grok-bot:{bot['name']}",
+                "resolved_model_observable": False,
+            },
+            "quota_hint": quota_hint,
+        }
+    except cc.CloudError as exc:
+        auth_pause = _map_cloud_error(exc, data_dir=data_dir, params=params)
+        if auth_pause is not None:
+            return auth_pause
+        raise
+
+
+def _execute_gateway(params: dict[str, Any], *, prompt: str, data_dir: pathlib.Path | None) -> dict[str, Any]:
+    run_id = str(params.get("run_id") or "grok-bot-gw")
+    target = str(params.get("target") or "default").strip() or "default"
+    remote_session_id = str(params.get("remote_session_id") or "").strip() or None
+    timeout_s = max(5.0, min(float(params.get("timeout_s") or 120.0), 180.0))
+
+    url_raw = os.environ.get("GROKBOT_GATEWAY_URL", "").strip()
+    tok = os.environ.get("SAND_GATEWAY_TOKEN", "").strip()
+    if not url_raw or not tok:
+        return {
+            "status": "needs_input",
+            "input_request": {
+                "kind": "auth_login",
+                "prompt": "Set GROKBOT_GATEWAY_URL and SAND_GATEWAY_TOKEN to connect to your Grok Bot sand-host gateway.",
+                "choices": [],
+                "action_url": "https://grok.com/",
+                "expires_at": _utc_iso_after(900),
+            },
+            "remote_session_id": f"grok-bot-gw-pending-{secrets.token_hex(6)}",
+            "checkpoint_token": secrets.token_hex(16),
+        }
+
+    try:
+        gw = gc.SandGatewayClient(base_url=url_raw, token=tok)
+        _emit_progress(run_id, "discover", 20, "Listing agents via sand-host gateway")
+        bots = gw.list_agents(timeout_s=min(15.0, timeout_s))
+        bot, _ = _resolve_bot_for_target(bots, target, remote_session_id)
+        _emit_progress(run_id, "dispatch", 50, f"Sending message to '{bot['name']}' via sand-host gateway")
+        res = gw.send_message(agent_id=bot["id"], message=prompt, timeout_s=timeout_s)
+        text = gc._extract_text(res) or json.dumps(res, ensure_ascii=False)
+        sid = f"{bot['id']}::gateway"
+        _record_session(data_dir, sid, {"mode": "gateway", "bot_id": bot["id"], "bot_name": bot["name"]})
+        return {
+            "status": "completed",
+            "brief_markdown": text,
+            "citations": [],
+            "artifacts": [],
+            "remote_session_id": sid,
+            "usage": {
+                "billing_mode": "subscription",
+                "tokens_in": None,
+                "tokens_out": None,
+                "estimated_usd": None,
+                "served_model": f"grok-bot-gateway:{bot['name']}",
+                "resolved_model_observable": False,
+            },
+            "quota_hint": {"plan": "grok-bot-gateway"},
+        }
+    except (ValueError, gc.GatewayWebhookError) as exc:
+        code = getattr(exc, "code", "CONFIG_ERROR")
+        if code == "AUTH_EXPIRED":
+            raise _RpcTypedError(str(exc), rpc_code=-32010, ao_code="AUTH_EXPIRED", category="needs_input") from exc
+        if code == "RATE_LIMITED":
+            raise _RpcTypedError(str(exc), rpc_code=-32021, ao_code="RATE_LIMITED", category="availability") from exc
+        raise _RpcTypedError(str(exc), rpc_code=-32000, ao_code=code, category="transient") from exc
+
+
+def _execute_webhook(params: dict[str, Any], *, prompt: str, data_dir: pathlib.Path | None) -> dict[str, Any]:
+    run_id = str(params.get("run_id") or "grok-bot-wh")
+    target = str(params.get("target") or "default").strip() or "default"
+    remote_session_id = str(params.get("remote_session_id") or "").strip() or None
+    timeout_s = max(5.0, min(float(params.get("timeout_s") or 120.0), 180.0))
+
+    try:
+        wh = gc.RoutineWebhookClient(
+            webhook_url=os.environ.get("GROK_BOT_WEBHOOK_URL", "").strip() or None,
+            webhook_key=os.environ.get("GROK_BOT_WEBHOOK_KEY", "").strip() or None,
+            bridge_url=os.environ.get("GROK_BOT_BRIDGE_URL", "").strip() or None,
+            bridge_key=os.environ.get("GROK_BOT_BRIDGE_KEY", "").strip() or None,
+        )
+        _emit_progress(run_id, "dispatch", 40, "Triggering Grok Bot Routine webhook")
+        res = wh.dispatch(
+            prompt=prompt,
+            run_id=run_id,
+            target=target,
+            remote_session_id=remote_session_id,
+            timeout_s=timeout_s,
+        )
+        _record_session(data_dir, res["remote_session_id"], {"mode": res["mode"], "target": target})
+        return {
+            "status": "completed",
+            "brief_markdown": res["text"],
+            "citations": [],
+            "artifacts": [],
+            "remote_session_id": res["remote_session_id"],
+            "usage": {
+                "billing_mode": "subscription",
+                "tokens_in": None,
+                "tokens_out": None,
+                "estimated_usd": None,
+                "served_model": f"grok-bot-{res['mode']}",
+                "resolved_model_observable": False,
+            },
+            "quota_hint": {"plan": "grok-bot-routine-webhook"},
+        }
+    except (ValueError, gc.GatewayWebhookError) as exc:
+        code = getattr(exc, "code", "CONFIG_ERROR")
+        if code == "AUTH_EXPIRED":
+            raise _RpcTypedError(str(exc), rpc_code=-32010, ao_code="AUTH_EXPIRED", category="needs_input") from exc
+        if code == "RATE_LIMITED":
+            raise _RpcTypedError(str(exc), rpc_code=-32021, ao_code="RATE_LIMITED", category="availability") from exc
+        raise _RpcTypedError(str(exc), rpc_code=-32000, ao_code=code, category="transient") from exc
+
+
+def _handle_dispatch(params: dict[str, Any]) -> dict[str, Any]:
+    data_dir = _data_dir()
+    mode = _select_mode()
+    prompt = str(params.get("prompt") or "").strip()
+
+    if mode == "cloud":
+        creds = _cloud_credentials(data_dir)
+        if not creds:
+            return _needs_pkce_login(data_dir=data_dir, original_params=params)
+        if not prompt:
+            return {
+                "status": "needs_input",
+                "input_request": {
+                    "kind": "clarification",
+                    "prompt": "Provide a non-empty task prompt for Grok Bot.",
+                    "choices": [],
+                    "action_url": None,
+                    "expires_at": _utc_iso_after(900),
+                },
+                "remote_session_id": str(params.get("remote_session_id") or f"grok-bot-empty-{secrets.token_hex(6)}"),
+                "checkpoint_token": secrets.token_hex(16),
+            }
+        return _execute_cloud(params, prompt=prompt, creds=creds, data_dir=data_dir)
+
+    if not prompt:
         return {
             "status": "needs_input",
             "input_request": {
                 "kind": "clarification",
-                "prompt": "Provide a research question or topic for Grok Bot.",
+                "prompt": "Provide a non-empty task prompt for Grok Bot.",
+                "choices": [],
+                "action_url": None,
+                "expires_at": _utc_iso_after(900),
             },
-            "remote_session_id": remote_session_id or f"grok-bot-pending-{run_id}",
+            "remote_session_id": str(params.get("remote_session_id") or f"grok-bot-empty-{secrets.token_hex(6)}"),
+            "checkpoint_token": secrets.token_hex(16),
         }
 
-    model, tools = _target_spec(target)
-    try:
-        resp = _call_xai_responses(
-            prompt=prompt,
-            model=model,
-            tools=tools,
-            previous_response_id=remote_session_id,
-            timeout_s=timeout_s,
-        )
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            return _auth_needs_input(
-                run_id,
-                remote_session_id,
-                f"xAI API rejected credentials (HTTP {exc.code}). Refresh XAI_API_KEY at https://console.x.ai/ and resume.",
+    if mode == "gateway":
+        return _execute_gateway(params, prompt=prompt, data_dir=data_dir)
+    return _execute_webhook(params, prompt=prompt, data_dir=data_dir)
+
+
+def _handle_resume(params: dict[str, Any]) -> dict[str, Any]:
+    data_dir = _data_dir()
+    checkpoint = str(params.get("checkpoint_token") or "").strip()
+    pending = _load_pending_state(data_dir, checkpoint) if checkpoint else None
+
+    if pending and pending.get("kind") == "pkce_login":
+        origin = cc.validate_api_origin(os.environ.get("GROK_BOT_API_ORIGIN"))
+        try:
+            polled = cc.poll_login_once(origin, str(pending["uuid"]), str(pending["verifier"]), timeout_s=10.0)
+        except cc.CloudError as exc:
+            auth_pause = _map_cloud_error(exc, data_dir=data_dir, params=pending.get("original_params") or params)
+            if auth_pause is not None:
+                return auth_pause
+            raise
+        if polled.get("status") != "authenticated":
+            return {
+                "status": "needs_input",
+                "input_request": {
+                    "kind": "auth_login",
+                    "prompt": "Browser login is still pending. Complete sign-in in your browser, then resume again with --confirmed.",
+                    "choices": [],
+                    "action_url": (
+                        f"{cc.LOGIN_ORIGIN}/loginDeepControl?"
+                        + f"challenge={cc._b64url(cc.hashlib.sha256(str(pending['verifier']).encode('ascii')).digest())}"
+                        + f"&uuid={pending['uuid']}&mode=login&redirectTarget=sand&supportsSelectedTeamLogin=true"
+                    ),
+                    "expires_at": _utc_iso_after(900),
+                },
+                "remote_session_id": str(params.get("remote_session_id") or f"grok-bot-auth-{checkpoint[:12]}"),
+                "checkpoint_token": checkpoint,
+            }
+        if data_dir is not None:
+            cc.save_credentials(data_dir, polled)
+        _delete_pending_state(data_dir, checkpoint)
+        orig = dict(pending.get("original_params") or {})
+        orig_prompt = str(orig.get("prompt") or params.get("user_input") or params.get("prompt") or "").strip()
+        if not orig_prompt:
+            return {
+                "status": "completed",
+                "brief_markdown": "Grok Bot authentication succeeded and credentials were saved privately to AO_PLUGIN_DATA_DIR.",
+                "citations": [],
+                "artifacts": [],
+                "remote_session_id": "grok-bot-authenticated",
+                "usage": {"billing_mode": "subscription", "resolved_model_observable": False},
+                "quota_hint": None,
+            }
+        return _execute_cloud({**orig, "run_id": params.get("run_id") or orig.get("run_id")}, prompt=orig_prompt, creds=polled, data_dir=data_dir)
+
+    if pending and pending.get("kind") == "watch_pending":
+        creds = _cloud_credentials(data_dir)
+        if not creds:
+            return _needs_pkce_login(data_dir=data_dir, original_params=params)
+        run_id = str(params.get("run_id") or "grok-bot-resume")
+        timeout_s = max(5.0, min(float(params.get("timeout_s") or 120.0), 180.0))
+        client = _make_cloud_client(creds)
+        bot_id = str(pending["bot_id"])
+        session_id = str(pending.get("session_id") or "")
+        bot_name = str(pending.get("bot_name") or bot_id)
+        try:
+            watch = client.watch_reply(
+                bot_id=bot_id,
+                session_id=session_id,
+                generation=int(pending.get("generation") or 0),
+                after_updated_seq=str(pending.get("after_updated_seq") or "0"),
+                sent_message_id=pending.get("sent_message_id"),
+                timeout_s=timeout_s,
+                on_progress=lambda phase, pct, msg, pt: _emit_progress(run_id, phase, pct, msg, pt),
             )
-        if exc.code == 429:
-            raise _RpcAvailabilityError(f"xAI rate limit / quota cooldown (HTTP 429)")
-        raise RuntimeError(f"xAI API request failed with HTTP {exc.code}")
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"xAI network error: {exc.reason}")
+        except cc.CloudError as exc:
+            auth_pause = _map_cloud_error(exc, data_dir=data_dir, params=params)
+            if auth_pause is not None:
+                return auth_pause
+            raise
+        if watch["completed"]:
+            _delete_pending_state(data_dir, checkpoint)
+            final_text = watch["text"] or str(pending.get("partial_text") or "")
+            return {
+                "status": "completed",
+                "brief_markdown": final_text,
+                "citations": [],
+                "artifacts": [],
+                "remote_session_id": f"{bot_id}::{session_id}",
+                "usage": {
+                    "billing_mode": "subscription",
+                    "tokens_in": None,
+                    "tokens_out": None,
+                    "estimated_usd": None,
+                    "served_model": f"grok-bot:{bot_name}",
+                    "resolved_model_observable": False,
+                },
+                "quota_hint": None,
+            }
+        pending["generation"] = watch["generation"]
+        pending["after_updated_seq"] = watch["after_updated_seq"]
+        if watch["text"]:
+            pending["partial_text"] = watch["text"]
+        _save_pending_state(data_dir, checkpoint, pending)
+        remaining_ttl = max(60, int(3600 - (time.time() - int(pending.get("created_at") or time.time()))))
+        return {
+            "status": "needs_input",
+            "input_request": {
+                "kind": "clarification",
+                "prompt": f"Grok Bot '{bot_name}' is still working. Resume again shortly to collect its final reply.",
+                "choices": ["collect"],
+                "action_url": None,
+                "expires_at": _utc_iso_after(remaining_ttl),
+            },
+            "remote_session_id": f"{bot_id}::{session_id}",
+            "checkpoint_token": checkpoint,
+        }
 
-    brief_md, citations = _extract_text_and_citations(resp)
-    if not brief_md:
-        brief_md = "Grok Bot completed the request but returned no textual content."
-
-    resp_id = str(resp.get("id") or remote_session_id or f"grok-bot-{run_id}")
-    usage_raw = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
-    served_model = str(resp.get("model") or model)
-    _save_session_record(resp_id, {"target": target, "model": served_model})
-
-    return {
-        "status": "completed",
-        "brief_markdown": brief_md,
-        "citations": citations,
-        "artifacts": [],
-        "remote_session_id": resp_id,
-        "usage": {
-            "billing_mode": "subscription",
-            "tokens_in": usage_raw.get("input_tokens"),
-            "tokens_out": usage_raw.get("output_tokens"),
-            "estimated_usd": None,
-            "served_model": served_model,
-            "resolved_model_observable": True,
-        },
-        "quota_hint": {"provider": "xai", "served_model": served_model},
-    }
+    # Standard multi-turn follow-up
+    merged = dict(params)
+    follow_up = str(params.get("user_input") or params.get("prompt") or "").strip()
+    merged["prompt"] = follow_up
+    return _handle_dispatch(merged)
 
 
-class _RpcAvailabilityError(RuntimeError):
-    pass
+def _handle_cancel(params: dict[str, Any]) -> dict[str, Any]:
+    del params
+    return {"cancelled": True, "partial_markdown": ""}
+
+
+def _run_rpc_loop() -> int:
+    for raw_line in sys.stdin:
+        if len(raw_line.encode("utf-8")) > MAX_LINE_BYTES:
+            _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Request exceeded 4 MiB frame cap"}})
+            continue
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as exc:
+            _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Invalid JSON: {exc}"}})
+            continue
+        if not isinstance(req, dict):
+            _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Request must be an object"}})
+            continue
+
+        rid = req.get("id")
+        method = req.get("method")
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        try:
+            if method == "plugin/handshake":
+                result = _handle_handshake(params)
+            elif method == "plugin/discover":
+                result = _handle_discover()
+            elif method == "plugin/dispatch":
+                result = _handle_dispatch(params)
+            elif method == "plugin/resume":
+                result = _handle_resume(params)
+            elif method == "plugin/cancel":
+                result = _handle_cancel(params)
+            else:
+                _send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Unknown method: {method}"}})
+                continue
+            _send({"jsonrpc": "2.0", "id": rid, "result": result})
+        except _RpcTypedError as exc:
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "error": {
+                        "code": exc.rpc_code,
+                        "message": str(exc),
+                        "data": {
+                            "ao_code": exc.ao_code,
+                            "category": exc.category,
+                            "retry_after_sec": exc.retry_after_sec,
+                        },
+                    },
+                }
+            )
+        except Exception as exc:
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "error": {
+                        "code": -32000,
+                        "message": str(exc),
+                        "data": {"ao_code": "INTERNAL_ERROR", "category": "transient"},
+                    },
+                }
+            )
+    return 0
+
+
+def _run_cli(args: list[str]) -> int:
+    cmd = args[0].strip().lower()
+    data_dir = _cli_data_dir()
+    origin = cc.validate_api_origin(os.environ.get("GROK_BOT_API_ORIGIN"))
+
+    if cmd == "login":
+        no_open = "--no-open" in args[1:]
+        flow = cc.create_login_flow()
+        print("Open this URL in your browser to authorize Grok Bot (isolated plugin login):")
+        print(f"  {flow['login_url']}")
+        if not no_open:
+            try:
+                webbrowser.open(flow["login_url"])
+            except Exception:
+                pass
+        print("Waiting for browser authorization...", flush=True)
+        res = cc.poll_login_blocking(origin, flow["uuid"], flow["verifier"], timeout_s=180.0)
+        saved_path = cc.save_credentials(data_dir, res)
+        client = _make_cloud_client(res)
+        me = client.get_me(timeout_s=10.0)
+        quota = None
+        try:
+            quota = cc.format_sand_quota_hint(client.get_sand_usage(timeout_s=10.0))
+        except cc.CloudError:
+            pass
+        print(f"Signed in as: {me.get('email') or me.get('userId') or me.get('authId')}")
+        print(f"Credentials saved (0600): {saved_path}")
+        if quota:
+            print(f"Grok Bot weekly quota: {json.dumps(quota, ensure_ascii=False)}")
+        return 0
+
+    if cmd == "status":
+        creds = _cloud_credentials(data_dir)
+        if not creds:
+            print(f"Not signed in (checked GROK_BOT_ACCESS_TOKEN and {data_dir / 'credentials.json'}).")
+            print("Run: python3 plugins/grok-bot/server.py login")
+            return 1
+        client = _make_cloud_client(creds)
+        me = client.get_me(timeout_s=10.0)
+        usage = cc.format_sand_quota_hint(client.get_sand_usage(timeout_s=10.0))
+        box = client.ensure_sandbox(wake=False, timeout_s=10.0)
+        print(
+            json.dumps(
+                {
+                    "account": me.get("email") or me.get("userId") or me.get("authId"),
+                    "quota_hint": usage,
+                    "sandbox_state": box["run_state"],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if cmd == "bots":
+        creds = _cloud_credentials(data_dir)
+        if not creds:
+            print("Not signed in. Run: python3 plugins/grok-bot/server.py login", file=sys.stderr)
+            return 1
+        client = _make_cloud_client(creds)
+        bots = client.list_bots(timeout_s=15.0)
+        for b in bots:
+            tag = "[room]" if b["is_room"] else "[bot]"
+            print(f"{tag} {_target_id_for_bot(b['id'])}  name={b['name']!r}  id={b['id']}")
+        return 0
+
+    print("Usage: server.py [login [--no-open] | status | bots]  (no args starts stdio JSON-RPC 2.0)", file=sys.stderr)
+    return 2
 
 
 def main() -> int:
-    for line in sys.stdin:
-        raw = line.strip()
-        if not raw:
-            continue
-        try:
-            msg = json.loads(raw)
-        except json.JSONDecodeError:
-            _send_error(None, -32700, "Invalid JSON payload", category="protocol")
-            continue
-        rid = msg.get("id")
-        method = str(msg.get("method") or "")
-        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
-        try:
-            if method == "plugin/handshake":
-                _send({"jsonrpc": "2.0", "id": rid, "result": _handle_handshake()})
-            elif method == "plugin/discover":
-                _send({"jsonrpc": "2.0", "id": rid, "result": _handle_discover()})
-            elif method == "plugin/dispatch":
-                result = _execute_research(
-                    run_id=str(params.get("run_id") or "run"),
-                    target=str(params.get("target") or "default"),
-                    prompt=str(params.get("prompt") or ""),
-                    remote_session_id=params.get("remote_session_id"),
-                    timeout_s=float(params.get("timeout_s") or 60.0),
-                )
-                _send({"jsonrpc": "2.0", "id": rid, "result": result})
-            elif method == "plugin/resume":
-                result = _execute_research(
-                    run_id=str(params.get("run_id") or "resume"),
-                    target=str(params.get("target") or "default"),
-                    prompt=str(params.get("user_input") or params.get("prompt") or ""),
-                    remote_session_id=params.get("remote_session_id"),
-                    timeout_s=float(params.get("timeout_s") or 60.0),
-                )
-                _send({"jsonrpc": "2.0", "id": rid, "result": result})
-            elif method == "plugin/cancel":
-                _send({"jsonrpc": "2.0", "id": rid, "result": {"cancelled": True, "partial_markdown": ""}})
-            else:
-                _send_error(rid, -32601, f"Unknown method: {method}", category="protocol")
-        except _RpcAvailabilityError as exc:
-            _send_error(rid, -32010, str(exc), category="availability")
-        except ValueError as exc:
-            _send_error(rid, -32602, str(exc), category="validation")
-        except Exception as exc:
-            _send_error(rid, -32000, str(exc), category="transient")
-    return 0
+    if len(sys.argv) > 1:
+        return _run_cli(sys.argv[1:])
+    return _run_rpc_loop()
 
 
 if __name__ == "__main__":
