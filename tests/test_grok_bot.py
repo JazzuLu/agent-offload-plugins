@@ -39,10 +39,14 @@ class _MockGrokBotServer(http.server.BaseHTTPRequestHandler):
     poll_ready: bool = False
     forced_status: int | None = None
     watch_returns_reply: bool = True
+    watch_hang_first_stream: bool = False
+    agent_status_busy: bool = False
+    agent_status_detail: str = "Checking live docs"
     sent_messages: list[dict] = []
     webhook_payloads: list[dict] = []
     gateway_messages: list[dict] = []
     seen_auth_headers: list[str] = []
+    status_poll_count: int = 0
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         return
@@ -126,6 +130,28 @@ class _MockGrokBotServer(http.server.BaseHTTPRequestHandler):
                 },
             )
             return
+        if self.path == "/aiserver.v1.GrokBotService/ListGrokBotAgentStatuses":
+            self.__class__.status_poll_count += 1
+            busy = self.__class__.agent_status_busy
+            self._write_json(
+                200,
+                {
+                    "statuses": [
+                        {
+                            "agentId": "bot-alpha-1",
+                            "isRunning": busy,
+                            "live": {
+                                "agentId": "bot-alpha-1",
+                                "isRunning": busy,
+                                "hasRunningSubagents": busy,
+                                "activity": {"kind": "tool", "tool": "SetStatus", "detail": self.__class__.agent_status_detail},
+                            },
+                            "client": {"lastMessagePreview": "working..."},
+                        }
+                    ]
+                },
+            )
+            return
         if self.path == "/aiserver.v1.GrokBotService/ListGrokBotTranscriptEntries":
             self._write_json(200, {"generation": 1, "entries": [{"seq": "10", "updatedSeq": "10"}]})
             return
@@ -146,6 +172,19 @@ class _MockGrokBotServer(http.server.BaseHTTPRequestHandler):
             sent_mid = last_msg.get("messageId", "m-0")
             sent_text = last_msg.get("text", "")
 
+            if self.__class__.watch_hang_first_stream:
+                self.__class__.watch_hang_first_stream = False
+                # Hold stream briefly to trigger a staged probe slice
+                import time as _t
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/connect+json")
+                self.end_headers()
+                self.wfile.write(_connect_frame({"connected": {"serverTimeMs": "1000"}}))
+                self.wfile.flush()
+                _t.sleep(1.2)
+                return
+
             frames = [
                 _connect_frame({"connected": {"serverTimeMs": "1000"}}),
                 _connect_frame({"boxState": {"snapshot": True, "state": {"runState": "running"}}}),
@@ -153,7 +192,14 @@ class _MockGrokBotServer(http.server.BaseHTTPRequestHandler):
                     {
                         "agentState": {
                             "snapshot": False,
-                            "live": [{"agentId": bot_id, "sessionId": session_id, "isRunning": True}],
+                            "live": [
+                                {
+                                    "agentId": bot_id,
+                                    "sessionId": session_id,
+                                    "isRunning": True,
+                                    "activity": {"detail": self.__class__.agent_status_detail},
+                                }
+                            ],
                         }
                     }
                 ),
@@ -281,10 +327,14 @@ class TestGrokBotV02(unittest.TestCase):
         _MockGrokBotServer.poll_ready = False
         _MockGrokBotServer.forced_status = None
         _MockGrokBotServer.watch_returns_reply = True
+        _MockGrokBotServer.watch_hang_first_stream = False
+        _MockGrokBotServer.agent_status_busy = False
+        _MockGrokBotServer.agent_status_detail = "Checking live docs"
         _MockGrokBotServer.sent_messages = []
         _MockGrokBotServer.webhook_payloads = []
         _MockGrokBotServer.gateway_messages = []
         _MockGrokBotServer.seen_auth_headers = []
+        _MockGrokBotServer.status_poll_count = 0
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockGrokBotServer)
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -601,6 +651,58 @@ class TestGrokBotV02(unittest.TestCase):
             )
         )
         del client
+
+    def test_staged_probe_activity_detail_and_idle_only_auto_nudge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Busy bot during probe -> emits waiting progress with activity_detail, does NOT nudge
+            _MockGrokBotServer.watch_hang_first_stream = True
+            _MockGrokBotServer.agent_status_busy = True
+            _MockGrokBotServer.agent_status_detail = "正在核查远程MCP与痛点"
+            _MockGrokBotServer.watch_returns_reply = True
+            env_busy = self._base_env(
+                {
+                    "AO_PLUGIN_DATA_DIR": td,
+                    "GROK_BOT_API_ORIGIN": f"http://127.0.0.1:{self.port}",
+                    "GROK_BOT_ACCESS_TOKEN": "gb-secret-token-never-echo",
+                    "GROK_BOT_PROBE_INTERVALS_S": "0.3,2.0",
+                    "GROK_BOT_AUTO_NUDGE": "1",
+                }
+            )
+            resps, notifs, _ = _run_rpc(
+                [{"jsonrpc": "2.0", "id": 1, "method": "plugin/dispatch", "params": {"run_id": "p1", "prompt": "Research MCP", "timeout_s": 25}}],
+                env_busy,
+            )
+            self.assertEqual(resps[0]["result"]["status"], "completed")
+            self.assertGreaterEqual(_MockGrokBotServer.status_poll_count, 1)
+            # Only the original message was sent — never nudged while busy!
+            self.assertEqual(len(_MockGrokBotServer.sent_messages), 1)
+            prog_msgs = [n.get("params", {}).get("message", "") for n in notifs if n.get("method") == "plugin/progress"]
+            self.assertTrue(any("正在核查远程MCP与痛点" in m for m in prog_msgs))
+
+            # 2) Idle/stalled bot during probe -> auto-nudge sends at most 1 status-check message
+            _MockGrokBotServer.sent_messages = []
+            _MockGrokBotServer.status_poll_count = 0
+            _MockGrokBotServer.watch_hang_first_stream = True
+            _MockGrokBotServer.agent_status_busy = False
+            _MockGrokBotServer.watch_returns_reply = True
+            resps2, notifs2, _ = _run_rpc(
+                [{"jsonrpc": "2.0", "id": 1, "method": "plugin/dispatch", "params": {"run_id": "p2", "prompt": "Stalled task", "timeout_s": 25}}],
+                env_busy,
+            )
+            self.assertEqual(resps2[0]["result"]["status"], "completed")
+            self.assertEqual(len(_MockGrokBotServer.sent_messages), 2)
+            self.assertTrue(any(n.get("params", {}).get("phase") == "nudge" for n in notifs2))
+
+            # 3) CLI transcript helper works cleanly
+            cli_proc = subprocess.run(
+                [sys.executable, str(PLUGIN_DIR / "server.py"), "transcript", "bot-alpha-1", "--limit", "5"],
+                capture_output=True,
+                text=True,
+                env=env_busy,
+                timeout=10,
+                check=True,
+            )
+            self.assertIn("Research Teammate", cli_proc.stdout)
 
 
 if __name__ == "__main__":

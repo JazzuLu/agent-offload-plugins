@@ -19,6 +19,7 @@ Mode is selected automatically (`GROK_BOT_MODE=auto`) or forced via `GROK_BOT_MO
   python3 plugins/grok-bot/server.py login
   python3 plugins/grok-bot/server.py status
   python3 plugins/grok-bot/server.py bots
+  python3 plugins/grok-bot/server.py transcript <bot_id_or_name> --limit 5
   ```
 - **Or seamless `needs_input` resume**: Dispatching a job when signed out returns `status: "needs_input"` (`kind: "auth_login"`) with the PKCE `action_url`; after signing in, run `offload.py resume <job_id> --confirmed`.
 - **Capabilities**:
@@ -41,4 +42,7 @@ Set both env vars to talk directly to a running Grok Bot host gateway (local or 
 - `GROK_BOT_ACCESS_TOKEN` / `GROK_BOT_REFRESH_TOKEN` / `GROK_BOT_TEAM_ID`: inject Cloud mode credentials directly via env.
 - `GROK_BOT_DEFAULT_ID`: pin the `default` target to a specific Bot UUID or name.
 - `GROK_BOT_WAKE_SANDBOX=0`: disable automatic `EnsureSandBox(wake=True)` before dispatch.
+- `GROK_BOT_WATCH_TIMEOUT_S`: max stream wait budget in seconds (default `600`, max `900`) with automatic cursor reconnect.
+- `GROK_BOT_PROBE_INTERVALS_S`: comma-separated staged status-probe thresholds in seconds (default `180,300,600` = 3m / 5m / 10m), emitting live `activity.detail` progress via `ListGrokBotAgentStatuses`.
+- `GROK_BOT_AUTO_NUDGE=1`: opt-in single gentle status check if a probe sees the Bot is completely idle (not running and no subagents) with no reply yet; never interrupts a busy Bot.
 - `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY`: standard proxy routing for both JSON RPCs and Connect streams.

@@ -549,6 +549,44 @@ def _emit_progress(run_id: str, phase: str, percent: int, message: str, partial_
     _send({"jsonrpc": "2.0", "method": "plugin/progress", "params": payload})
 
 
+def _parse_probe_intervals() -> tuple[float, ...]:
+    raw = os.environ.get("GROK_BOT_PROBE_INTERVALS_S", "180,300,600").strip()
+    if not raw:
+        return (180.0, 300.0, 600.0)
+    vals: list[float] = []
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            v = float(part)
+            if v > 0:
+                vals.append(v)
+        except ValueError:
+            continue
+    return tuple(sorted(vals)) if vals else (180.0, 300.0, 600.0)
+
+
+def _effective_watch_timeout(params: dict[str, Any]) -> float:
+    env_raw = os.environ.get("GROK_BOT_WATCH_TIMEOUT_S", "").strip()
+    if env_raw:
+        try:
+            return max(5.0, min(float(env_raw), 900.0))
+        except ValueError:
+            pass
+    raw_param = params.get("timeout_s")
+    if raw_param is not None:
+        try:
+            return max(5.0, min(float(raw_param), 900.0))
+        except (TypeError, ValueError):
+            pass
+    return 600.0
+
+
+def _auto_nudge_enabled() -> bool:
+    return os.environ.get("GROK_BOT_AUTO_NUDGE", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _execute_cloud(
     params: dict[str, Any],
     *,
@@ -559,7 +597,9 @@ def _execute_cloud(
     run_id = str(params.get("run_id") or "grok-bot-run")
     target = str(params.get("target") or "default").strip() or "default"
     remote_session_id = str(params.get("remote_session_id") or "").strip() or None
-    timeout_s = max(5.0, min(float(params.get("timeout_s") or 120.0), 180.0))
+    timeout_s = _effective_watch_timeout(params)
+    probe_intervals = _parse_probe_intervals()
+    auto_nudge = _auto_nudge_enabled()
     wake_box = os.environ.get("GROK_BOT_WAKE_SANDBOX", "1").strip().lower() not in ("0", "false", "no")
 
     try:
@@ -592,6 +632,8 @@ def _execute_cloud(
             after_updated_seq=tail["after_updated_seq"],
             sent_message_id=sent["message_id"],
             timeout_s=max(5.0, timeout_s - 10.0),
+            probe_intervals_s=probe_intervals,
+            auto_nudge=auto_nudge,
             on_progress=lambda phase, pct, msg, pt: _emit_progress(run_id, phase, pct, msg, pt),
         )
         try:
@@ -872,7 +914,7 @@ def _handle_resume(params: dict[str, Any]) -> dict[str, Any]:
         if not creds:
             return _needs_pkce_login(data_dir=data_dir, original_params=params)
         run_id = str(params.get("run_id") or "grok-bot-resume")
-        timeout_s = max(5.0, min(float(params.get("timeout_s") or 120.0), 180.0))
+        timeout_s = _effective_watch_timeout(params)
         client = _make_cloud_client(creds)
         bot_id = str(pending["bot_id"])
         session_id = str(pending.get("session_id") or "")
@@ -885,6 +927,8 @@ def _handle_resume(params: dict[str, Any]) -> dict[str, Any]:
                 after_updated_seq=str(pending.get("after_updated_seq") or "0"),
                 sent_message_id=pending.get("sent_message_id"),
                 timeout_s=timeout_s,
+                probe_intervals_s=_parse_probe_intervals(),
+                auto_nudge=_auto_nudge_enabled(),
                 on_progress=lambda phase, pct, msg, pt: _emit_progress(run_id, phase, pct, msg, pt),
             )
         except cc.CloudError as exc:
@@ -1081,7 +1125,41 @@ def _run_cli(args: list[str]) -> int:
             print(f"{tag} {_target_id_for_bot(b['id'])}  name={b['name']!r}  id={b['id']}")
         return 0
 
-    print("Usage: server.py [login [--no-open] | status | bots]  (no args starts stdio JSON-RPC 2.0)", file=sys.stderr)
+    if cmd == "transcript":
+        creds = _cloud_credentials(data_dir)
+        if not creds:
+            print("Not signed in. Run: python3 plugins/grok-bot/server.py login", file=sys.stderr)
+            return 1
+        target_arg = args[1] if len(args) > 1 and not args[1].startswith("--") else "default"
+        limit = 5
+        for idx, tok in enumerate(args[1:], start=1):
+            if tok == "--limit" and idx + 1 < len(args):
+                try:
+                    limit = max(1, min(int(args[idx + 1]), 50))
+                except ValueError:
+                    pass
+        client = _make_cloud_client(creds)
+        bots = client.list_bots(timeout_s=15.0)
+        bot, sess_id = _resolve_bot_for_target(bots, target_arg)
+        st_rows = client.list_agent_statuses([bot["id"]], timeout_s=10.0)
+        if st_rows:
+            st0 = st_rows[0]
+            print(
+                f"Bot: {bot['name']} ({bot['id']}) | running={st0['is_running']} | "
+                f"subagents={st0['has_running_subagents']} | activity={st0['activity_detail'] or 'idle'}"
+            )
+        tr = client.list_transcript(bot_id=bot["id"], session_id=sess_id, limit=limit, timeout_s=15.0)
+        for e in sorted(tr["entries"], key=lambda x: x["seq"]):
+            b = e.get("body") or {}
+            msg = b.get("message") if isinstance(b.get("message"), dict) else {}
+            content = str(msg.get("content") or b.get("text") or "").strip()
+            if not content:
+                continue
+            print(f"\n--- seq={e['seq']} ({b.get('kind') or e['entry_kind']}) ---")
+            print(content)
+        return 0
+
+    print("Usage: server.py [login [--no-open] | status | bots | transcript <bot> [--limit N]]", file=sys.stderr)
     return 2
 
 
