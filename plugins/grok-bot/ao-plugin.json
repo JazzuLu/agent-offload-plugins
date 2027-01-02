@@ -3,6 +3,15 @@
   "api_version": "2.0",
   "id": "official/grok-bot",
   "version": "0.2.0",
+  "breaking": true,
+  "breaking_notes": {
+    "en": "v0.2.0 replaces the legacy XAI_API_KEY endpoint with real Grok Bot (sand) Cloud Computer PKCE / Gateway / Routine Webhook transport. Re-authenticate after upgrading.",
+    "zh": "v0.2.0 从旧版 XAI_API_KEY 接口切换为真正的 Grok Bot（云端电脑）PKCE / 网关 / Routine Webhook 传输，升级后需重新登录认证。"
+  },
+  "auth_migration": {
+    "from": "xai_api_key",
+    "to": "cursor_pkce_cloud_rpc"
+  },
   "license": "MIT",
   "kind": "connector",
   "subtype": "personal-agent",
