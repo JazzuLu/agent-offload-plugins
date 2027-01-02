@@ -1522,7 +1522,19 @@ def _run_cli(args: list[str]) -> int:
     return 2
 
 
+def _ensure_utf8_stdio() -> None:
+    """Force UTF-8 on stdin/stdout/stderr so Windows cp1252 consoles handle non-ASCII bot names & activity text."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def main() -> int:
+    _ensure_utf8_stdio()
     if len(sys.argv) > 1:
         return _run_cli(sys.argv[1:])
     return _run_rpc_loop()
