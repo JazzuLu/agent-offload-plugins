@@ -18,12 +18,13 @@
 
 Official Tier-2 (`stdio-rpc`) and declarative plugins for [`agent-offload`](https://github.com/JazzuLu/agent-offload) (`v2.0+` / `v3.2+`). Keeping official connectors outside the core repository preserves `agent-offload` core's zero-dependency, vendor-agnostic micro-kernel boundary while giving all official plugins unified CI, conformance verification, and deterministic dual-SHA-256 release packaging.
 
-## Official Plugins (10)
+## Official Plugins (11)
 
 Browse interactive cards, trust disclosures, and GitHub Discussions ratings on the **[Public Plugin Marketplace](https://agentoffload.dev/plugins/)** ([中文市场](https://agentoffload.dev/zh/plugins/)):
 
 | Plugin ID | Marketplace | Directory | Kind | Trust Tier | Quota Isolation | Summary |
 | --- | --- | --- | --- | --- | --- | --- |
+| `official/model-fingerprint` | [Details](https://agentoffload.dev/plugins/official-model-fingerprint/) | [`plugins/model-fingerprint`](plugins/model-fingerprint) | `diagnostic` (`fingerprint`, default optional) | `read` | `local` | Keyless, deterministic local model fingerprint & degradation oracle combining single-token JSD self-baseline drift, API side-channel checks, and randomized-seed IQ canaries. |
 | `official/grok-bot` | [Details](https://agentoffload.dev/plugins/official-grok-bot/) | [`plugins/grok-bot`](plugins/grok-bot) | `connector` (`personal-agent`) | `external` | `independent_consumer` | Real Grok Bot (`sand` 24/7 cloud-computer teammates) via isolated browser PKCE Cloud RPC, `sand-host` HTTP Gateway, or Official Routine Webhooks with independent weekly quota reporting. |
 | `official/gemini-app` | [Details](https://agentoffload.dev/plugins/official-gemini-app/) | [`plugins/gemini-app`](plugins/gemini-app) | `connector` (`personal-agent`) | `external` | `independent_consumer` | Async Google Gemini Deep Research via official Interactions API with background polling, citations & `previous_interaction_id` resume. |
 | `official/muse` | [Details](https://agentoffload.dev/plugins/official-muse/) | [`plugins/muse`](plugins/muse) | `connector` (`personal-agent`) | `external` | `independent_consumer` | Async research & agentic tasks via official Meta Model API (`muse-spark` / `muse-wonder-1.0`) with `needs_input` auth & resume. |
