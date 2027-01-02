@@ -23,6 +23,7 @@ import secrets
 import socket
 import ssl
 import struct
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -597,6 +598,46 @@ def _open_connect_stream(
     return conn, resp
 
 
+_SETTLEMENT_SUCCESS = frozenset(
+    {
+        "1",
+        "success",
+        "ok",
+        "completed",
+        "settlement_outcome_success",
+        "grok_bot_turn_settlement_outcome_success",
+    }
+)
+_SETTLEMENT_FAILED = frozenset(
+    {
+        "2",
+        "3",
+        "failed",
+        "error",
+        "cancelled",
+        "canceled",
+        "aborted",
+        "settlement_outcome_failed",
+        "settlement_outcome_error",
+        "settlement_outcome_cancelled",
+        "grok_bot_turn_settlement_outcome_failed",
+        "grok_bot_turn_settlement_outcome_cancelled",
+    }
+)
+
+
+def normalize_settlement_outcome(raw: Any) -> str:
+    """Normalize lastTurnSettlement.outcome across string and numeric wire enums."""
+    if raw is None:
+        return ""
+    s = str(raw).strip().lower()
+    if s in _SETTLEMENT_SUCCESS:
+        return "success"
+    if s in _SETTLEMENT_FAILED:
+        return "failed"
+    return s
+
+
 class GrokBotCloudClient:
     """Pure-stdlib client for Grok Bot Cloud RPC (`api2.cursor.sh`)."""
 
@@ -841,7 +882,11 @@ class GrokBotCloudClient:
                     "has_running_subagents": bool(live.get("hasRunningSubagents")),
                     "activity_detail": str(activity.get("detail") or "").strip(),
                     "activity_tool": str(activity.get("tool") or "").strip(),
+                    "updated_at_ms": _parse_uint64(live.get("updatedAtMs")),
+                    "stale_after_ms": _parse_uint64(live.get("staleAfterMs")),
                     "last_settlement": settlement or None,
+                    "settlement_outcome": normalize_settlement_outcome(settlement.get("outcome")),
+                    "settled_at_ms": _parse_uint64(settlement.get("settledAtMs")),
                     "last_message_preview": str(client_info.get("lastMessagePreview") or "").strip(),
                 }
             )
@@ -855,36 +900,91 @@ class GrokBotCloudClient:
         generation: int = 0,
         after_updated_seq: str = "0",
         sent_message_id: str | None = None,
-        timeout_s: float = 600.0,
-        probe_intervals_s: tuple[float, ...] = (180.0, 300.0, 600.0),
-        auto_nudge: bool = False,
+        sent_at_ms: int | None = None,
+        timeout_s: float = 160.0,
+        stale_timeout_s: float = 90.0,
+        keepalive_interval_s: float = 25.0,
+        min_stall_elapsed_s: float = 180.0,
         on_progress: Callable[[str, int, str, str], None] | None = None,
+        on_status_snapshot: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        """Watch WatchGrokBotTranscripts with automatic cursor reconnect & staged status probes.
+        """Event-driven WatchGrokBotTranscripts with 25s keepalive thread + silence watchdog.
 
-        Staged probes (default 3m / 5m / 10m):
-        - Queries ``ListGrokBotAgentStatuses`` and emits live ``activity.detail`` progress.
-        - Never interrupts a busy Bot (``isRunning`` or ``hasRunningSubagents``).
-        - When ``auto_nudge=True`` and the Bot is idle with no final reply, sends at most
-          one gentle status-check message to recover stalled turns.
+        Never tears down a healthy Connect stream on fixed intervals and NEVER sends
+        unsolicited nudge messages from transport. Returns an exact 4-state outcome:
+        ``COMPLETED`` | ``WORKING`` | ``SUSPECT_STALL`` | ``FAILED``.
         """
         start_ts = time.monotonic()
-        total_budget = max(3.0, min(float(timeout_s), 900.0))
+        effective_sent_ms = int(sent_at_ms) if sent_at_ms is not None else int(time.time() * 1000)
+        total_budget = max(1.0, min(float(timeout_s), 3600.0))
         deadline = start_ts + total_budget
-        probes = sorted(float(x) for x in probe_intervals_s if float(x) > 0)
-        next_probe_idx = 0
+        stale_after_s = max(0.2, min(float(stale_timeout_s), 300.0))
+        ka_interval = max(0.05, min(float(keepalive_interval_s), 45.0))
 
         cur_generation = int(generation)
         cur_seq = _parse_uint64(after_updated_seq)
         messages: dict[str, str] = {}
         message_order: list[str] = []
         saw_running = False
-        completed_via_state = False
         seen_sent_echo = False
-        nudges_sent = 0
-        last_activity_detail = ""
+        final_state = "WORKING"
+        failure_summary = ""
         reconnect_attempts = 0
-        max_reconnects = 12
+        max_reconnects = 20
+        consecutive_idle_no_reply = 0
+        consecutive_frozen_probes = 0
+        last_observed_updated_ms = 0
+        last_send_status = "unknown"
+        last_settlement_obj: dict[str, Any] | None = None
+
+        state_lock = threading.Lock()
+        stop_event = threading.Event()
+        shared_state: dict[str, Any] = {
+            "state": "WORKING",
+            "phase": "watching",
+            "is_running": True,
+            "has_running_subagents": False,
+            "activity_detail": "",
+            "last_preview": "",
+            "elapsed_s": 0.0,
+        }
+
+        def _update_shared(**kwargs: Any) -> dict[str, Any]:
+            with state_lock:
+                shared_state.update(kwargs)
+                shared_state["elapsed_s"] = round(time.monotonic() - start_ts, 1)
+                return dict(shared_state)
+
+        def _emit_snapshot(snap: dict[str, Any]) -> None:
+            if on_status_snapshot is not None:
+                try:
+                    on_status_snapshot(snap)
+                except Exception:
+                    pass
+
+        def _keepalive_loop() -> None:
+            while not stop_event.wait(ka_interval):
+                if stop_event.is_set():
+                    break
+                with state_lock:
+                    if stop_event.is_set():
+                        break
+                    snap = dict(shared_state)
+                    snap["elapsed_s"] = round(time.monotonic() - start_ts, 1)
+                _emit_snapshot(snap)
+                if on_progress is not None and not stop_event.is_set():
+                    detail = snap.get("activity_detail") or ""
+                    phase = snap.get("phase") or "watching"
+                    sub = " (subagents)" if snap.get("has_running_subagents") else ""
+                    elapsed_i = int(snap["elapsed_s"])
+                    msg = f"Waiting ({elapsed_i}s{sub}): {detail}" if detail else f"Waiting ({elapsed_i}s{sub})"
+                    try:
+                        on_progress(phase, 65, msg, "")
+                    except Exception:
+                        pass
+
+        keepalive_thread = threading.Thread(target=_keepalive_loop, name="grok-bot-keepalive", daemon=True)
+        keepalive_thread.start()
 
         def _collect_from_transcript() -> bool:
             nonlocal cur_generation, cur_seq, seen_sent_echo
@@ -917,305 +1017,333 @@ class GrokBotCloudClient:
                     messages[eid] = text
             return added
 
-        def _run_staged_probe(elapsed_s: float) -> bool:
-            """Inspect live Bot status; returns True if Bot has finished with a reply."""
-            nonlocal completed_via_state, nudges_sent, last_activity_detail, saw_running
-            mins = int(elapsed_s // 60)
-            secs = int(elapsed_s % 60)
-            elapsed_lbl = f"{mins}m{secs:02d}s" if mins else f"{secs}s"
-            status_list: list[dict[str, Any]] = []
+        def _settlement_confirms_success(outcome: str, settled_ms: int) -> bool:
+            return outcome == "success" and settled_ms > 0 and settled_ms >= (effective_sent_ms - 10_000)
+
+        def _settlement_confirms_failure(outcome: str, settled_ms: int) -> bool:
+            # Never treat missing (0) or stale prior-turn settlement as this turn failing.
+            return outcome == "failed" and settled_ms > 0 and settled_ms >= (effective_sent_ms - 10_000)
+
+        def _run_health_probe() -> str:
+            """Read-only 4-state health probe executed ONLY on silence/disconnect/budget-end."""
+            nonlocal saw_running, stale_after_s, consecutive_idle_no_reply, consecutive_frozen_probes
+            nonlocal last_observed_updated_ms, last_send_status, last_settlement_obj, failure_summary
+
+            elapsed_s = time.monotonic() - start_ts
+            status_rows: list[dict[str, Any]] = []
             try:
-                status_list = self.list_agent_statuses([bot_id], timeout_s=8.0)
+                status_rows = self.list_agent_statuses([bot_id], timeout_s=8.0)
             except CloudError:
                 pass
-            st = status_list[0] if status_list else None
-            is_busy = bool(st and (st["is_running"] or st["is_composing"] or st["has_running_subagents"]))
-            if st and st.get("activity_detail"):
-                last_activity_detail = st["activity_detail"]
-            _collect_from_transcript()
-            if is_busy:
-                saw_running = True
-                sub_tag = " · subagents active" if (st and st["has_running_subagents"]) else ""
-                detail_tag = f": {last_activity_detail}" if last_activity_detail else ""
-                if on_progress:
-                    on_progress("waiting", 68, f"Still waiting ({elapsed_lbl}{sub_tag}){detail_tag}", "")
-                return False
-            if messages:
-                completed_via_state = True
-                return True
-            if auto_nudge and nudges_sent < 1 and st is not None:
-                nudges_sent += 1
-                if on_progress:
-                    on_progress("nudge", 70, f"No reply after {elapsed_lbl} and bot appears idle; sending status check nudge", "")
+            st = status_rows[0] if status_rows else None
+
+            if sent_message_id and not seen_sent_echo and not messages:
                 try:
-                    self.send_message(
-                        bot_id=bot_id,
-                        text="请汇报当前任务进度；如已完成请直接返回完整结果。",
-                        session_id=session_id,
-                        timeout_s=15.0,
-                    )
+                    ss = self.get_send_status(bot_id=bot_id, message_id=sent_message_id, session_id=session_id, timeout_s=6.0)
+                    last_send_status = str(ss.get("status") or "unknown")
+                    if last_send_status == "rejected":
+                        return "SUSPECT_STALL"
                 except CloudError:
                     pass
-                return False
-            if on_progress:
-                on_progress("waiting", 68, f"Checked status at {elapsed_lbl} (idle, awaiting reply)", "")
-            return False
 
-        while time.monotonic() < deadline and reconnect_attempts <= max_reconnects:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.5:
-                break
+            _collect_from_transcript()
 
-            # Compute socket read slice up to next staged probe threshold or deadline
-            elapsed = time.monotonic() - start_ts
-            while next_probe_idx < len(probes) and elapsed >= probes[next_probe_idx]:
-                if _run_staged_probe(elapsed):
+            if st is None:
+                if messages and not saw_running:
+                    return "COMPLETED"
+                return "WORKING"
+
+            if st["stale_after_ms"] > 0:
+                stale_after_s = max(30.0, min(st["stale_after_ms"] / 1000.0, 300.0))
+            last_settlement_obj = st.get("last_settlement")
+            is_busy = bool(st["is_running"] or st["is_composing"] or st["has_running_subagents"])
+            detail = st.get("activity_detail") or ""
+            snap = _update_shared(
+                phase="running" if is_busy else "idle",
+                is_running=st["is_running"],
+                has_running_subagents=st["has_running_subagents"],
+                activity_detail=detail,
+                last_preview=st.get("last_message_preview") or "",
+            )
+            _emit_snapshot(snap)
+
+            if _settlement_confirms_failure(st["settlement_outcome"], st["settled_at_ms"]):
+                failure_summary = f"Turn settled with outcome={st['settlement_outcome']}"
+                return "FAILED"
+
+            if not is_busy:
+                if messages:
+                    return "COMPLETED"
+                consecutive_frozen_probes = 0
+                if elapsed_s >= float(min_stall_elapsed_s):
+                    consecutive_idle_no_reply += 1
+                    if consecutive_idle_no_reply >= 2:
+                        return "SUSPECT_STALL"
+                return "WORKING"
+
+            # Bot is busy
+            saw_running = True
+            consecutive_idle_no_reply = 0
+            upd_ms = st["updated_at_ms"]
+            now_ms = int(time.time() * 1000)
+            freeze_threshold_ms = max(3.0 * stale_after_s, 270.0) * 1000.0
+            if upd_ms > 0 and (now_ms - upd_ms) > freeze_threshold_ms:
+                if last_observed_updated_ms == upd_ms:
+                    consecutive_frozen_probes += 1
+                else:
+                    consecutive_frozen_probes = 1
+                last_observed_updated_ms = upd_ms
+                if consecutive_frozen_probes >= 2:
+                    return "SUSPECT_STALL"
+            else:
+                consecutive_frozen_probes = 0
+                if upd_ms > 0:
+                    last_observed_updated_ms = upd_ms
+            return "WORKING"
+
+        try:
+            while time.monotonic() < deadline and reconnect_attempts <= max_reconnects:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.3:
                     break
-                next_probe_idx += 1
-            if completed_via_state:
-                break
 
-            next_probe_wait = (
-                max(1.0, probes[next_probe_idx] - (time.monotonic() - start_ts))
-                if next_probe_idx < len(probes)
-                else remaining
-            )
-            slice_timeout = min(remaining, next_probe_wait)
-
-            headers = self._headers(content_type="application/connect+json")
-            headers["Accept"] = "application/connect+json"
-            headers["Connect-Accept-Encoding"] = "identity"
-            frame_body = encode_connect_frame(
-                {
-                    "cursors": [
-                        {
-                            "agentId": bot_id,
-                            "sessionId": session_id,
-                            "generation": int(cur_generation),
-                            "afterUpdatedSeq": str(cur_seq),
-                        }
-                    ],
-                    "includeUnlistedAgents": False,
-                    "inlineBodyMaxBytes": 262144,
-                }
-            )
-            cursor_too_old = False
-            stream_ended_cleanly = False
-            hit_probe_slice = False
-
-            try:
-                conn, resp = _open_connect_stream(
-                    self.api_origin,
-                    "/aiserver.v1.GrokBotService/WatchGrokBotTranscripts",
-                    headers=headers,
-                    frame_body=frame_body,
-                    timeout_s=min(20.0, max(2.0, slice_timeout)),
+                headers = self._headers(content_type="application/connect+json")
+                headers["Accept"] = "application/connect+json"
+                headers["Connect-Accept-Encoding"] = "identity"
+                frame_body = encode_connect_frame(
+                    {
+                        "cursors": [
+                            {
+                                "agentId": bot_id,
+                                "sessionId": session_id,
+                                "generation": int(cur_generation),
+                                "afterUpdatedSeq": str(cur_seq),
+                            }
+                        ],
+                        "includeUnlistedAgents": False,
+                        "inlineBodyMaxBytes": 262144,
+                    }
                 )
-            except CloudError as exc:
-                if exc.code in ("AUTH_EXPIRED", "SIGN_IN_POLICY_VIOLATION", "RATE_LIMITED"):
-                    raise
-                reconnect_attempts += 1
-                if reconnect_attempts > max_reconnects or (deadline - time.monotonic()) <= 2.0:
-                    break
-                time.sleep(min(2.0, max(0.2, deadline - time.monotonic())))
-                continue
+                cursor_too_old = False
+                stream_ended_cleanly = False
+                hit_silence = False
 
-            try:
-                sock = getattr(resp.fp, "raw", None)
-                raw_sock = getattr(sock, "_sock", None) if sock is not None else None
-                if raw_sock is not None:
-                    try:
-                        raw_sock.settimeout(max(0.5, slice_timeout))
-                    except OSError:
-                        pass
-                for frame in iter_connect_frames(resp):
-                    now = time.monotonic()
-                    remaining = deadline - now
-                    if remaining <= 0:
+                try:
+                    conn, resp = _open_connect_stream(
+                        self.api_origin,
+                        "/aiserver.v1.GrokBotService/WatchGrokBotTranscripts",
+                        headers=headers,
+                        frame_body=frame_body,
+                        timeout_s=min(20.0, max(1.0, remaining)),
+                    )
+                except CloudError as exc:
+                    if exc.code in ("AUTH_EXPIRED", "SIGN_IN_POLICY_VIOLATION", "RATE_LIMITED"):
+                        raise
+                    reconnect_attempts += 1
+                    probe_state = _run_health_probe()
+                    if probe_state != "WORKING":
+                        final_state = probe_state
                         break
-                    elapsed = now - start_ts
-                    if next_probe_idx < len(probes) and elapsed >= probes[next_probe_idx]:
-                        hit_probe_slice = True
+                    if reconnect_attempts > max_reconnects or (deadline - time.monotonic()) <= 1.0:
                         break
+                    time.sleep(min(2.0, max(0.2, deadline - time.monotonic())))
+                    continue
+
+                try:
+                    sock = getattr(resp.fp, "raw", None)
+                    raw_sock = getattr(sock, "_sock", None) if sock is not None else None
                     if raw_sock is not None:
-                        next_wait = (
-                            max(0.5, probes[next_probe_idx] - elapsed)
-                            if next_probe_idx < len(probes)
-                            else remaining
-                        )
                         try:
-                            raw_sock.settimeout(max(0.5, min(remaining, next_wait)))
+                            raw_sock.settimeout(max(0.2, min(stale_after_s, remaining)))
                         except OSError:
                             pass
-
-                    if isinstance(frame.get("boxState"), dict):
-                        st_obj = frame["boxState"].get("state")
-                        run_st = st_obj.get("runState") if isinstance(st_obj, dict) else st_obj
-                        if on_progress:
-                            on_progress("sandbox", 30, f"Cloud sandbox state: {run_st}", "")
-
-                    if isinstance(frame.get("computerActions"), dict):
-                        actions = frame["computerActions"].get("actions") or []
-                        if actions and on_progress:
-                            on_progress("computer_use", 55, f"Grok Bot running {len(actions)} cloud computer action(s)", "")
-
-                    if isinstance(frame.get("turnFailed"), dict):
-                        tf = frame["turnFailed"]
-                        if tf.get("agentId") == bot_id and (tf.get("sessionId") or "") == session_id:
-                            summary = str(tf.get("summary") or f"code={tf.get('code')}")
-                            raise CloudError(f"Grok Bot turn failed: {summary}", code="TURN_FAILED")
-
-                    if isinstance(frame.get("cursorTooOld"), dict):
-                        cto = frame["cursorTooOld"]
-                        if cto.get("agentId") == bot_id and (cto.get("sessionId") or "") == session_id:
-                            cursor_too_old = True
-                            if cto.get("generation") is not None:
-                                cur_generation = int(cto.get("generation") or cur_generation)
+                    for frame in iter_connect_frames(resp):
+                        now = time.monotonic()
+                        remaining = deadline - now
+                        if remaining <= 0:
                             break
+                        if raw_sock is not None:
+                            try:
+                                raw_sock.settimeout(max(0.2, min(stale_after_s, remaining)))
+                            except OSError:
+                                pass
 
-                    rows = frame.get("rows")
-                    if isinstance(rows, dict) and rows.get("agentId") == bot_id and (rows.get("sessionId") or "") == session_id:
-                        next_gen = int(rows.get("generation") or 0)
-                        is_replay = rows.get("replay") is True
-                        if next_gen != cur_generation:
-                            cur_generation = next_gen
-                            cur_seq = 0
-                            messages.clear()
-                            message_order.clear()
-                            seen_sent_echo = False
-                        entries = rows.get("entries") or []
-                        entries_sorted = sorted(
-                            (e for e in entries if isinstance(e, dict)),
-                            key=lambda e: _parse_uint64(e.get("updatedSeq") if e.get("updatedSeq") is not None else e.get("seq")),
-                        )
-                        for entry in entries_sorted:
-                            upd = _parse_uint64(entry.get("updatedSeq") if entry.get("updatedSeq") is not None else entry.get("seq"))
-                            if upd <= cur_seq:
-                                continue
-                            cur_seq = upd
-                            body = decode_transcript_entry(entry)
-                            if not body:
-                                continue
-                            if _is_sent_user_echo(body, entry, sent_message_id):
-                                seen_sent_echo = True
-                                continue
-                            if is_replay and sent_message_id and not seen_sent_echo:
-                                continue
-                            if _is_assistant_text_entry(body, entry, sent_message_id):
-                                eid = str(entry.get("entryId") or body.get("id") or f"seq-{upd}")
-                                text = str(body["message"]["content"])
-                                if eid not in messages:
-                                    message_order.append(eid)
-                                messages[eid] = text
-                                if on_progress:
-                                    on_progress("streaming", 75, "Receiving Grok Bot reply", text[-240:])
+                        if isinstance(frame.get("boxState"), dict):
+                            st_obj = frame["boxState"].get("state")
+                            run_st = st_obj.get("runState") if isinstance(st_obj, dict) else st_obj
+                            if on_progress:
+                                on_progress("sandbox", 30, f"Cloud sandbox state: {run_st}", "")
 
-                    agent_state = frame.get("agentState")
-                    if isinstance(agent_state, dict):
-                        live_rows = [
-                            r
-                            for r in (agent_state.get("live") or [])
-                            if isinstance(r, dict)
-                            and r.get("agentId") == bot_id
-                            and (r.get("sessionId") or "") == session_id
-                        ]
-                        for live in live_rows:
-                            activity = live.get("activity") if isinstance(live.get("activity"), dict) else {}
-                            detail = str(activity.get("detail") or "").strip()
-                            if detail:
-                                last_activity_detail = detail
-                            is_busy = bool(
-                                live.get("isRunning")
-                                or live.get("isComposingMessage")
-                                or live.get("hasRunningSubagents")
+                        if isinstance(frame.get("computerActions"), dict):
+                            actions = frame["computerActions"].get("actions") or []
+                            if actions and on_progress:
+                                on_progress("computer_use", 55, f"Grok Bot running {len(actions)} cloud computer action(s)", "")
+
+                        if isinstance(frame.get("turnFailed"), dict):
+                            tf = frame["turnFailed"]
+                            if tf.get("agentId") == bot_id and (tf.get("sessionId") or "") == session_id:
+                                failure_summary = str(tf.get("summary") or f"code={tf.get('code')}")
+                                final_state = "FAILED"
+                                break
+
+                        if isinstance(frame.get("cursorTooOld"), dict):
+                            cto = frame["cursorTooOld"]
+                            if cto.get("agentId") == bot_id and (cto.get("sessionId") or "") == session_id:
+                                cursor_too_old = True
+                                if cto.get("generation") is not None:
+                                    cur_generation = int(cto.get("generation") or cur_generation)
+                                break
+
+                        rows = frame.get("rows")
+                        if isinstance(rows, dict) and rows.get("agentId") == bot_id and (rows.get("sessionId") or "") == session_id:
+                            next_gen = int(rows.get("generation") or 0)
+                            is_replay = rows.get("replay") is True
+                            if next_gen != cur_generation:
+                                cur_generation = next_gen
+                                cur_seq = 0
+                                messages.clear()
+                                message_order.clear()
+                                seen_sent_echo = False
+                            entries = rows.get("entries") or []
+                            entries_sorted = sorted(
+                                (e for e in entries if isinstance(e, dict)),
+                                key=lambda e: _parse_uint64(e.get("updatedSeq") if e.get("updatedSeq") is not None else e.get("seq")),
                             )
-                            if is_busy:
-                                saw_running = True
-                                if on_progress:
-                                    phase = "composing" if live.get("isComposingMessage") else "running"
-                                    sub_note = " (subagents)" if live.get("hasRunningSubagents") else ""
-                                    msg = f"Grok Bot is {phase}{sub_note}: {detail}" if detail else f"Grok Bot is {phase}{sub_note}"
-                                    on_progress(phase, 65, msg, "")
-                            elif messages and saw_running:
-                                completed_via_state = True
-                        if completed_via_state:
-                            break
-                else:
-                    stream_ended_cleanly = True
-            except (TimeoutError, socket.timeout):
-                hit_probe_slice = True
-            except CloudError as exc:
-                if exc.code in ("TURN_FAILED", "AUTH_EXPIRED", "SIGN_IN_POLICY_VIOLATION", "RATE_LIMITED"):
-                    raise
-                reconnect_attempts += 1
-            finally:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                            for entry in entries_sorted:
+                                upd = _parse_uint64(entry.get("updatedSeq") if entry.get("updatedSeq") is not None else entry.get("seq"))
+                                if upd <= cur_seq:
+                                    continue
+                                cur_seq = upd
+                                body = decode_transcript_entry(entry)
+                                if not body:
+                                    continue
+                                if _is_sent_user_echo(body, entry, sent_message_id):
+                                    seen_sent_echo = True
+                                    continue
+                                if is_replay and sent_message_id and not seen_sent_echo:
+                                    continue
+                                if _is_assistant_text_entry(body, entry, sent_message_id):
+                                    eid = str(entry.get("entryId") or body.get("id") or f"seq-{upd}")
+                                    text = str(body["message"]["content"])
+                                    if eid not in messages:
+                                        message_order.append(eid)
+                                    messages[eid] = text
+                                    snap = _update_shared(phase="streaming", last_preview=text[-240:])
+                                    _emit_snapshot(snap)
+                                    if on_progress:
+                                        on_progress("streaming", 75, "Receiving Grok Bot reply", text[-240:])
 
-            if completed_via_state:
-                break
-
-            if cursor_too_old:
-                _collect_from_transcript()
-                reconnect_attempts += 1
-                if messages:
-                    st_rows = []
+                        agent_state = frame.get("agentState")
+                        if isinstance(agent_state, dict):
+                            live_rows = [
+                                r
+                                for r in (agent_state.get("live") or [])
+                                if isinstance(r, dict)
+                                and r.get("agentId") == bot_id
+                                and (r.get("sessionId") or "") == session_id
+                            ]
+                            for live in live_rows:
+                                activity = live.get("activity") if isinstance(live.get("activity"), dict) else {}
+                                detail = str(activity.get("detail") or "").strip()
+                                srv_stale = _parse_uint64(live.get("staleAfterMs"))
+                                if srv_stale > 0:
+                                    stale_after_s = max(30.0, min(srv_stale / 1000.0, 300.0))
+                                settlement = live.get("lastTurnSettlement") if isinstance(live.get("lastTurnSettlement"), dict) else None
+                                s_outcome = normalize_settlement_outcome(settlement.get("outcome")) if settlement else ""
+                                s_ms = _parse_uint64(settlement.get("settledAtMs")) if settlement else 0
+                                if settlement is not None:
+                                    last_settlement_obj = settlement
+                                    if _settlement_confirms_failure(s_outcome, s_ms):
+                                        failure_summary = f"Turn settled with outcome={s_outcome}"
+                                        final_state = "FAILED"
+                                        break
+                                is_busy = bool(
+                                    live.get("isRunning")
+                                    or live.get("isComposingMessage")
+                                    or live.get("hasRunningSubagents")
+                                )
+                                snap = _update_shared(
+                                    phase="composing" if live.get("isComposingMessage") else ("running" if is_busy else "idle"),
+                                    is_running=bool(live.get("isRunning")),
+                                    has_running_subagents=bool(live.get("hasRunningSubagents")),
+                                    activity_detail=detail or shared_state.get("activity_detail", ""),
+                                )
+                                _emit_snapshot(snap)
+                                if is_busy:
+                                    saw_running = True
+                                    if on_progress:
+                                        phase = "composing" if live.get("isComposingMessage") else "running"
+                                        sub_note = " (subagents)" if live.get("hasRunningSubagents") else ""
+                                        msg = f"Grok Bot is {phase}{sub_note}: {detail}" if detail else f"Grok Bot is {phase}{sub_note}"
+                                        on_progress(phase, 65, msg, "")
+                                elif messages:
+                                    if saw_running or (settlement is not None and _settlement_confirms_success(s_outcome, s_ms)):
+                                        final_state = "COMPLETED"
+                            if final_state in ("COMPLETED", "FAILED"):
+                                break
+                    else:
+                        stream_ended_cleanly = True
+                except (TimeoutError, socket.timeout):
+                    hit_silence = True
+                except CloudError as exc:
+                    if exc.code in ("TURN_FAILED", "AUTH_EXPIRED", "SIGN_IN_POLICY_VIOLATION", "RATE_LIMITED"):
+                        raise
+                    reconnect_attempts += 1
+                finally:
                     try:
-                        st_rows = self.list_agent_statuses([bot_id], timeout_s=8.0)
-                    except CloudError:
+                        conn.close()
+                    except Exception:
                         pass
-                    if not st_rows or not (st_rows[0]["is_running"] or st_rows[0]["has_running_subagents"]):
-                        completed_via_state = True
-                        break
-                continue
 
-            if hit_probe_slice:
-                elapsed = time.monotonic() - start_ts
-                while next_probe_idx < len(probes) and elapsed >= probes[next_probe_idx]:
-                    if _run_staged_probe(elapsed):
-                        break
-                    next_probe_idx += 1
-                if completed_via_state:
+                if final_state in ("COMPLETED", "FAILED", "SUSPECT_STALL"):
                     break
-                continue
 
-            if stream_ended_cleanly:
-                # Server closed Connect stream (e.g. absoluteLifetimeMs or mock EOF):
-                # check if reply is already complete or reconnect from cursor.
-                if messages and not saw_running:
-                    completed_via_state = True
-                    break
-                st_rows = []
-                try:
-                    st_rows = self.list_agent_statuses([bot_id], timeout_s=6.0)
-                except CloudError:
-                    pass
-                if st_rows:
-                    st0 = st_rows[0]
-                    is_busy = bool(st0["is_running"] or st0["is_composing"] or st0["has_running_subagents"])
-                    if not is_busy:
-                        _collect_from_transcript()
-                        if messages:
-                            completed_via_state = True
+                if cursor_too_old or hit_silence or stream_ended_cleanly:
+                    probe_state = _run_health_probe()
+                    if probe_state != "WORKING":
+                        final_state = probe_state
                         break
-                else:
-                    # Endpoint does not serve ListGrokBotAgentStatuses (e.g. simple stream EOF):
-                    # stop cleanly rather than tight-loop reconnecting on EOF.
-                    break
-                reconnect_attempts += 1
+                    # Avoid tight-loop reconnecting on simple mock EOF when no status endpoint exists
+                    if stream_ended_cleanly:
+                        try:
+                            probe_rows = self.list_agent_statuses([bot_id], timeout_s=5.0)
+                        except CloudError:
+                            probe_rows = []
+                        if not probe_rows:
+                            break
+                        st0 = probe_rows[0]
+                        if not (st0["is_running"] or st0["is_composing"] or st0["has_running_subagents"]):
+                            break
+                    reconnect_attempts += 1
+        finally:
+            # Strict deadlock-free shutdown: signal WITHOUT holding state_lock, then join
+            # before returning so zero late plugin/progress frames can follow the RPC response.
+            stop_event.set()
+            keepalive_thread.join(timeout=2.0)
 
         merged_text = "\n\n".join(messages[eid] for eid in message_order if messages.get(eid, "").strip()).strip()
-        is_completed = bool(merged_text) and (completed_via_state or not saw_running)
+        if final_state == "WORKING" and merged_text and not saw_running:
+            final_state = "COMPLETED"
+        final_snap = _update_shared(state=final_state)
+        _emit_snapshot(final_snap)
+        if final_state == "FAILED":
+            raise CloudError(f"Grok Bot turn failed: {failure_summary or 'unknown'}", code="TURN_FAILED")
         return {
-            "completed": is_completed,
+            "state": final_state,
+            "completed": final_state == "COMPLETED",
             "text": merged_text,
             "generation": cur_generation,
             "after_updated_seq": str(cur_seq),
-            "timed_out": not is_completed,
-            "activity_detail": last_activity_detail,
-            "nudges_sent": nudges_sent,
+            "timed_out": final_state != "COMPLETED",
+            "activity_detail": final_snap.get("activity_detail", ""),
+            "elapsed_s": final_snap.get("elapsed_s", 0.0),
+            "diagnostics": {
+                "send_status": last_send_status,
+                "last_settlement": last_settlement_obj,
+                "is_running": final_snap.get("is_running"),
+                "has_running_subagents": final_snap.get("has_running_subagents"),
+                "stale_after_s": stale_after_s,
+            },
         }
 
 

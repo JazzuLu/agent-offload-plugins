@@ -42,6 +42,9 @@ class _MockGrokBotServer(http.server.BaseHTTPRequestHandler):
     watch_hang_first_stream: bool = False
     agent_status_busy: bool = False
     agent_status_detail: str = "Checking live docs"
+    send_status_code: int = 2  # 2=accepted, 1=not-found, 3=rejected, 4=pending
+    settlement_outcome: object = None
+    settlement_at_ms: int = 0
     sent_messages: list[dict] = []
     webhook_payloads: list[dict] = []
     gateway_messages: list[dict] = []
@@ -130,9 +133,25 @@ class _MockGrokBotServer(http.server.BaseHTTPRequestHandler):
                 },
             )
             return
+        if self.path == "/aiserver.v1.GrokBotService/GetGrokBotSendStatus":
+            self._write_json(200, {"status": self.__class__.send_status_code})
+            return
         if self.path == "/aiserver.v1.GrokBotService/ListGrokBotAgentStatuses":
             self.__class__.status_poll_count += 1
             busy = self.__class__.agent_status_busy
+            live_obj: dict = {
+                "agentId": "bot-alpha-1",
+                "isRunning": busy,
+                "hasRunningSubagents": busy,
+                "updatedAtMs": str(int(__import__("time").time() * 1000)),
+                "staleAfterMs": "90000",
+                "activity": {"kind": "tool", "tool": "SetStatus", "detail": self.__class__.agent_status_detail},
+            }
+            if self.__class__.settlement_outcome is not None:
+                live_obj["lastTurnSettlement"] = {
+                    "outcome": self.__class__.settlement_outcome,
+                    "settledAtMs": str(self.__class__.settlement_at_ms),
+                }
             self._write_json(
                 200,
                 {
@@ -140,12 +159,7 @@ class _MockGrokBotServer(http.server.BaseHTTPRequestHandler):
                         {
                             "agentId": "bot-alpha-1",
                             "isRunning": busy,
-                            "live": {
-                                "agentId": "bot-alpha-1",
-                                "isRunning": busy,
-                                "hasRunningSubagents": busy,
-                                "activity": {"kind": "tool", "tool": "SetStatus", "detail": self.__class__.agent_status_detail},
-                            },
+                            "live": live_obj,
                             "client": {"lastMessagePreview": "working..."},
                         }
                     ]
@@ -330,6 +344,9 @@ class TestGrokBotV02(unittest.TestCase):
         _MockGrokBotServer.watch_hang_first_stream = False
         _MockGrokBotServer.agent_status_busy = False
         _MockGrokBotServer.agent_status_detail = "Checking live docs"
+        _MockGrokBotServer.send_status_code = 2
+        _MockGrokBotServer.settlement_outcome = None
+        _MockGrokBotServer.settlement_at_ms = 0
         _MockGrokBotServer.sent_messages = []
         _MockGrokBotServer.webhook_payloads = []
         _MockGrokBotServer.gateway_messages = []
@@ -652,53 +669,163 @@ class TestGrokBotV02(unittest.TestCase):
         )
         del client
 
-    def test_staged_probe_activity_detail_and_idle_only_auto_nudge(self) -> None:
+    def test_rev3_silence_watchdog_keepalive_zero_auto_nudge_and_cli_send_watch(self) -> None:
+        # 1) Settlement outcome enum normalization (string + numeric)
+        self.assertEqual(cc.normalize_settlement_outcome("success"), "success")
+        self.assertEqual(cc.normalize_settlement_outcome(1), "success")
+        self.assertEqual(cc.normalize_settlement_outcome("SETTLEMENT_OUTCOME_FAILED"), "failed")
+        self.assertEqual(cc.normalize_settlement_outcome(2), "failed")
+
         with tempfile.TemporaryDirectory() as td:
-            # 1) Busy bot during probe -> emits waiting progress with activity_detail, does NOT nudge
+            # 2) Keepalive thread emits progress while socket blocks; silence triggers read-only probe, ZERO auto-nudge
             _MockGrokBotServer.watch_hang_first_stream = True
             _MockGrokBotServer.agent_status_busy = True
             _MockGrokBotServer.agent_status_detail = "正在核查远程MCP与痛点"
             _MockGrokBotServer.watch_returns_reply = True
-            env_busy = self._base_env(
+            client = cc.GrokBotCloudClient(
+                access_token="gb-secret-token-never-echo",
+                api_origin=f"http://127.0.0.1:{self.port}",
+            )
+            progress_events: list[tuple[str, str]] = []
+            snapshots: list[dict] = []
+            watch_res = client.watch_reply(
+                bot_id="bot-alpha-1",
+                session_id="sess-1",
+                generation=1,
+                after_updated_seq="10",
+                sent_message_id="m-keepalive",
+                timeout_s=15.0,
+                stale_timeout_s=0.4,
+                keepalive_interval_s=0.15,
+                on_progress=lambda phase, pct, msg, pt: progress_events.append((phase, msg)),
+                on_status_snapshot=lambda snap: snapshots.append(snap),
+            )
+            self.assertEqual(watch_res["state"], "COMPLETED")
+            self.assertTrue(watch_res["completed"])
+            self.assertGreaterEqual(_MockGrokBotServer.status_poll_count, 1)
+            # Zero unsolicited messages sent by watch_reply
+            self.assertEqual(len(_MockGrokBotServer.sent_messages), 0)
+            self.assertTrue(any("正在核查远程MCP与痛点" in msg for _, msg in progress_events))
+            self.assertTrue(any(s.get("state") == "COMPLETED" for s in snapshots))
+
+            # 1b) Sticky prior-turn lastTurnSettlement (missing/old timestamp) must NOT block completion or falsely fail
+            _MockGrokBotServer.watch_hang_first_stream = True
+            _MockGrokBotServer.agent_status_busy = False
+            _MockGrokBotServer.watch_returns_reply = True
+            _MockGrokBotServer.settlement_outcome = "failed"
+            _MockGrokBotServer.settlement_at_ms = 0  # missing/prior timestamp must be ignored
+            sticky_res = client.watch_reply(
+                bot_id="bot-alpha-1",
+                session_id="sess-1",
+                generation=1,
+                after_updated_seq="10",
+                sent_message_id="m-sticky",
+                timeout_s=15.0,
+                stale_timeout_s=0.3,
+                keepalive_interval_s=0.2,
+            )
+            self.assertEqual(sticky_res["state"], "COMPLETED")
+            _MockGrokBotServer.settlement_outcome = None
+            _MockGrokBotServer.settlement_at_ms = 0
+
+            # 3) GetGrokBotSendStatus == rejected -> immediate SUSPECT_STALL with explicit choices & zero auto-nudge
+            _MockGrokBotServer.sent_messages = []
+            _MockGrokBotServer.status_poll_count = 0
+            _MockGrokBotServer.watch_hang_first_stream = True
+            _MockGrokBotServer.watch_returns_reply = False
+            _MockGrokBotServer.agent_status_busy = False
+            _MockGrokBotServer.send_status_code = 3  # rejected
+            env_stall = self._base_env(
                 {
                     "AO_PLUGIN_DATA_DIR": td,
                     "GROK_BOT_API_ORIGIN": f"http://127.0.0.1:{self.port}",
                     "GROK_BOT_ACCESS_TOKEN": "gb-secret-token-never-echo",
-                    "GROK_BOT_PROBE_INTERVALS_S": "0.3,2.0",
-                    "GROK_BOT_AUTO_NUDGE": "1",
+                    "GROK_BOT_STALE_TIMEOUT_S": "0.4",
                 }
             )
-            resps, notifs, _ = _run_rpc(
-                [{"jsonrpc": "2.0", "id": 1, "method": "plugin/dispatch", "params": {"run_id": "p1", "prompt": "Research MCP", "timeout_s": 25}}],
-                env_busy,
+            resps_stall, _, _ = _run_rpc(
+                [{"jsonrpc": "2.0", "id": 1, "method": "plugin/dispatch", "params": {"run_id": "s1", "prompt": "Test stall", "timeout_s": 30}}],
+                env_stall,
             )
-            self.assertEqual(resps[0]["result"]["status"], "completed")
-            self.assertGreaterEqual(_MockGrokBotServer.status_poll_count, 1)
-            # Only the original message was sent — never nudged while busy!
+            r_stall = resps_stall[0]["result"]
+            self.assertEqual(r_stall["status"], "needs_input")
+            self.assertEqual(r_stall["input_request"]["choices"], ["nudge", "collect", "abort"])
             self.assertEqual(len(_MockGrokBotServer.sent_messages), 1)
-            prog_msgs = [n.get("params", {}).get("message", "") for n in notifs if n.get("method") == "plugin/progress"]
-            self.assertTrue(any("正在核查远程MCP与痛点" in m for m in prog_msgs))
 
-            # 2) Idle/stalled bot during probe -> auto-nudge sends at most 1 status-check message
-            _MockGrokBotServer.sent_messages = []
-            _MockGrokBotServer.status_poll_count = 0
-            _MockGrokBotServer.watch_hang_first_stream = True
-            _MockGrokBotServer.agent_status_busy = False
-            _MockGrokBotServer.watch_returns_reply = True
-            resps2, notifs2, _ = _run_rpc(
-                [{"jsonrpc": "2.0", "id": 1, "method": "plugin/dispatch", "params": {"run_id": "p2", "prompt": "Stalled task", "timeout_s": 25}}],
-                env_busy,
+            # 4) wait_mode="submit_only" returns immediately without waiting
+            _MockGrokBotServer.send_status_code = 2
+            resps_sub, _, _ = _run_rpc(
+                [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "plugin/dispatch",
+                        "params": {"run_id": "sub1", "prompt": "Async research", "wait_mode": "submit_only"},
+                    }
+                ],
+                env_stall,
             )
-            self.assertEqual(resps2[0]["result"]["status"], "completed")
-            self.assertEqual(len(_MockGrokBotServer.sent_messages), 2)
-            self.assertTrue(any(n.get("params", {}).get("phase") == "nudge" for n in notifs2))
+            self.assertEqual(resps_sub[0]["result"]["status"], "needs_input")
+            self.assertEqual(resps_sub[0]["result"]["input_request"]["choices"], ["collect"])
 
-            # 3) CLI transcript helper works cleanly
+            # 5) CLI send + --if-idle busy guard + watch (pure stdout Markdown, status.json & result.md in runs/)
+            _MockGrokBotServer.watch_hang_first_stream = False
+            _MockGrokBotServer.watch_returns_reply = True
+            _MockGrokBotServer.agent_status_busy = True
+            busy_send = subprocess.run(
+                [sys.executable, str(PLUGIN_DIR / "server.py"), "send", "bot-alpha-1", "--prompt", "hi", "--if-idle"],
+                capture_output=True,
+                text=True,
+                env=env_stall,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(busy_send.returncode, 4)
+
+            _MockGrokBotServer.agent_status_busy = False
+            ok_send = subprocess.run(
+                [sys.executable, str(PLUGIN_DIR / "server.py"), "send", "bot-alpha-1", "--prompt", "CLI async test"],
+                capture_output=True,
+                text=True,
+                env=env_stall,
+                timeout=10,
+                check=True,
+            )
+            handle = json.loads(ok_send.stdout)
+            run_id = handle["run_id"]
+            self.assertTrue((pathlib.Path(td) / "runs" / f"{run_id}.json").is_file())
+
+            ok_watch = subprocess.run(
+                [sys.executable, str(PLUGIN_DIR / "server.py"), "watch", run_id, "--timeout", "15"],
+                capture_output=True,
+                text=True,
+                env=env_stall,
+                timeout=15,
+                check=True,
+            )
+            # CLI watch stdout must be pure final Markdown (no JSON-RPC progress lines!)
+            self.assertNotIn('"jsonrpc"', ok_watch.stdout)
+            self.assertIn("Cloud Bot completed: CLI async test", ok_watch.stdout)
+            self.assertTrue((pathlib.Path(td) / "runs" / f"{run_id}.status.json").is_file())
+            self.assertTrue((pathlib.Path(td) / "runs" / f"{run_id}.result.md").is_file())
+
+            # Path traversal run_id rejected fail-closed
+            bad_watch = subprocess.run(
+                [sys.executable, str(PLUGIN_DIR / "server.py"), "watch", "../../etc/passwd"],
+                capture_output=True,
+                text=True,
+                env=env_stall,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(bad_watch.returncode, 2)
+
+            # CLI transcript helper works cleanly
             cli_proc = subprocess.run(
                 [sys.executable, str(PLUGIN_DIR / "server.py"), "transcript", "bot-alpha-1", "--limit", "5"],
                 capture_output=True,
                 text=True,
-                env=env_busy,
+                env=env_stall,
                 timeout=10,
                 check=True,
             )

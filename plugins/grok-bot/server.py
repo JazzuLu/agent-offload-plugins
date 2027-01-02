@@ -24,7 +24,9 @@ import os
 import pathlib
 import re
 import secrets
+import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from typing import Any
@@ -61,9 +63,14 @@ class _RpcTypedError(RuntimeError):
         self.retry_after_sec = retry_after_sec
 
 
+_STDOUT_LOCK = threading.Lock()
+
+
 def _send(obj: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with _STDOUT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
 def _data_dir() -> pathlib.Path | None:
@@ -133,7 +140,8 @@ def _target_id_for_bot(bot_id: str) -> str:
     return f"bot.{cleaned}"[:80]
 
 
-_PENDING_TTL_BY_KIND = {"pkce_login": 900, "watch_pending": 3600}
+_PENDING_TTL_BY_KIND = {"pkce_login": 900, "watch_pending": 86400}
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 def _pending_file(data_dir: pathlib.Path, token: str) -> pathlib.Path | None:
@@ -143,6 +151,31 @@ def _pending_file(data_dir: pathlib.Path, token: str) -> pathlib.Path | None:
     return data_dir / f"pending_{safe_tok}.json"
 
 
+def _sweep_expired_pending(data_dir: pathlib.Path) -> None:
+    """Lazily remove expired pending_*.json files so 24h checkpoints never leak."""
+    if not data_dir.is_dir():
+        return
+    now = time.time()
+    try:
+        for entry in data_dir.iterdir():
+            if not (entry.name.startswith("pending_") and entry.name.endswith(".json")):
+                continue
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            try:
+                data = json.loads(entry.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                ttl = _PENDING_TTL_BY_KIND.get(str(data.get("kind") or ""), 900)
+                created_at = int(data.get("created_at") or 0)
+                if created_at <= 0 or (now - created_at) > ttl:
+                    entry.unlink(missing_ok=True)
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+    except OSError:
+        pass
+
+
 def _save_pending_state(data_dir: pathlib.Path | None, token: str, state: dict[str, Any]) -> None:
     if data_dir is None:
         return
@@ -150,6 +183,7 @@ def _save_pending_state(data_dir: pathlib.Path | None, token: str, state: dict[s
     if p is None:
         return
     try:
+        _sweep_expired_pending(data_dir)
         cc._write_json_private(p, state)
     except OSError:
         pass
@@ -549,42 +583,91 @@ def _emit_progress(run_id: str, phase: str, percent: int, message: str, partial_
     _send({"jsonrpc": "2.0", "method": "plugin/progress", "params": payload})
 
 
-def _parse_probe_intervals() -> tuple[float, ...]:
-    raw = os.environ.get("GROK_BOT_PROBE_INTERVALS_S", "180,300,600").strip()
-    if not raw:
-        return (180.0, 300.0, 600.0)
-    vals: list[float] = []
-    for part in raw.split(","):
-        part = part.strip()
-        if not part:
-            continue
+def _stale_timeout_seconds() -> float:
+    raw = os.environ.get("GROK_BOT_STALE_TIMEOUT_S", "").strip()
+    if raw:
         try:
-            v = float(part)
-            if v > 0:
-                vals.append(v)
-        except ValueError:
-            continue
-    return tuple(sorted(vals)) if vals else (180.0, 300.0, 600.0)
-
-
-def _effective_watch_timeout(params: dict[str, Any]) -> float:
-    env_raw = os.environ.get("GROK_BOT_WATCH_TIMEOUT_S", "").strip()
-    if env_raw:
-        try:
-            return max(5.0, min(float(env_raw), 900.0))
+            return max(0.2, min(float(raw), 300.0))
         except ValueError:
             pass
+    return 90.0
+
+
+def _rpc_budget_seconds(params: dict[str, Any]) -> float:
+    """Strictly honor caller timeout_s and AO plugin_rpc.py 180s default total cap."""
     raw_param = params.get("timeout_s")
     if raw_param is not None:
         try:
-            return max(5.0, min(float(raw_param), 900.0))
+            return max(5.0, min(float(raw_param), 180.0))
         except (TypeError, ValueError):
             pass
-    return 600.0
+    return 180.0
 
 
-def _auto_nudge_enabled() -> bool:
-    return os.environ.get("GROK_BOT_AUTO_NUDGE", "0").strip().lower() in ("1", "true", "yes", "on")
+def _safe_run_path(data_dir: pathlib.Path, run_id: str, suffix: str) -> pathlib.Path:
+    if not _RUN_ID_RE.match(run_id):
+        raise ValueError(f"Invalid run_id {run_id!r}: must match ^[A-Za-z0-9_-]{{1,64}}$")
+    runs_dir = data_dir / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    if runs_dir.is_symlink():
+        raise ValueError("Refusing symlink runs directory inside AO_PLUGIN_DATA_DIR")
+    target = runs_dir / f"{run_id}{suffix}"
+    if target.is_symlink():
+        raise ValueError(f"Refusing symlink run artifact: {target.name}")
+    resolved_runs = runs_dir.resolve()
+    resolved_target = target.resolve()
+    resolved_target.relative_to(resolved_runs)
+    return target
+
+
+def _write_text_private(path: pathlib.Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    raw = text.encode("utf-8")
+    try:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, raw)
+        finally:
+            os.close(fd)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _notify_macos(title: str, body: str) -> None:
+    """Send a macOS notification using argv parameters only (zero AppleScript injection)."""
+    if sys.platform != "darwin":
+        return
+    try:
+        subprocess.run(
+            [
+                "osascript",
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 1 of argv) with title (item 2 of argv)",
+                "-e",
+                "end run",
+                "--",
+                body,
+                title,
+            ],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception:
+        pass
 
 
 def _execute_cloud(
@@ -593,13 +676,15 @@ def _execute_cloud(
     prompt: str,
     creds: dict[str, Any],
     data_dir: pathlib.Path | None,
+    dispatch_t0: float | None = None,
 ) -> dict[str, Any]:
+    t0 = dispatch_t0 if dispatch_t0 is not None else time.monotonic()
     run_id = str(params.get("run_id") or "grok-bot-run")
     target = str(params.get("target") or "default").strip() or "default"
     remote_session_id = str(params.get("remote_session_id") or "").strip() or None
-    timeout_s = _effective_watch_timeout(params)
-    probe_intervals = _parse_probe_intervals()
-    auto_nudge = _auto_nudge_enabled()
+    wait_mode = str(params.get("wait_mode") or "stream").strip().lower()
+    rpc_budget_s = _rpc_budget_seconds(params)
+    stale_timeout_s = _stale_timeout_seconds()
     wake_box = os.environ.get("GROK_BOT_WAKE_SANDBOX", "1").strip().lower() not in ("0", "false", "no")
 
     try:
@@ -609,7 +694,7 @@ def _execute_cloud(
 
     try:
         _emit_progress(run_id, "discover", 10, "Loading Grok Bot roster")
-        bots = client.list_bots(timeout_s=min(15.0, timeout_s))
+        bots = client.list_bots(timeout_s=min(15.0, rpc_budget_s))
         bot, session_id = _resolve_bot_for_target(bots, target, remote_session_id)
         bot_id = bot["id"]
 
@@ -623,7 +708,57 @@ def _execute_cloud(
         # Capture tail cursor BEFORE sending to avoid missing fast replies.
         tail = client.list_transcript(bot_id=bot_id, session_id=session_id, limit=1, timeout_s=10.0)
         _emit_progress(run_id, "dispatch", 30, f"Sending task to Grok Bot '{bot['name']}'")
+        sent_at_ms = int(time.time() * 1000)
         sent = client.send_message(bot_id=bot_id, text=prompt, session_id=session_id, timeout_s=15.0)
+        composite_sid = f"{bot_id}::{session_id}"
+
+        watch_budget_s = rpc_budget_s - (time.monotonic() - t0) - 18.0
+        if wait_mode == "submit_only" or watch_budget_s <= 5.0:
+            checkpoint = secrets.token_hex(16)
+            _save_pending_state(
+                data_dir,
+                checkpoint,
+                {
+                    "kind": "watch_pending",
+                    "bot_id": bot_id,
+                    "bot_name": bot["name"],
+                    "session_id": session_id,
+                    "generation": tail["generation"],
+                    "after_updated_seq": tail["after_updated_seq"],
+                    "sent_message_id": sent["message_id"],
+                    "sent_at_ms": sent_at_ms,
+                    "partial_text": "",
+                    "created_at": int(time.time()),
+                },
+            )
+            _record_session(
+                data_dir,
+                composite_sid,
+                {
+                    "mode": "cloud",
+                    "bot_id": bot_id,
+                    "bot_name": bot["name"],
+                    "session_id": session_id,
+                    "generation": tail["generation"],
+                    "after_updated_seq": tail["after_updated_seq"],
+                    "last_message_id": sent["message_id"],
+                },
+            )
+            return {
+                "status": "needs_input",
+                "input_request": {
+                    "kind": "clarification",
+                    "prompt": (
+                        f"Grok Bot '{bot['name']}' accepted the task (delivery={sent['delivery']}). "
+                        "Resume with 'collect' or watch asynchronously via CLI `server.py watch`."
+                    ),
+                    "choices": ["collect"],
+                    "action_url": None,
+                    "expires_at": _utc_iso_after(86400),
+                },
+                "remote_session_id": composite_sid,
+                "checkpoint_token": checkpoint,
+            }
 
         watch = client.watch_reply(
             bot_id=bot_id,
@@ -631,9 +766,9 @@ def _execute_cloud(
             generation=tail["generation"],
             after_updated_seq=tail["after_updated_seq"],
             sent_message_id=sent["message_id"],
-            timeout_s=max(5.0, timeout_s - 10.0),
-            probe_intervals_s=probe_intervals,
-            auto_nudge=auto_nudge,
+            sent_at_ms=sent_at_ms,
+            timeout_s=watch_budget_s,
+            stale_timeout_s=stale_timeout_s,
             on_progress=lambda phase, pct, msg, pt: _emit_progress(run_id, phase, pct, msg, pt),
         )
         try:
@@ -643,7 +778,6 @@ def _execute_cloud(
         except (cc.CloudError, OSError):
             quota_hint = None
 
-        composite_sid = f"{bot_id}::{session_id}"
         _record_session(
             data_dir,
             composite_sid,
@@ -671,21 +805,36 @@ def _execute_cloud(
                     "generation": watch["generation"],
                     "after_updated_seq": watch["after_updated_seq"],
                     "sent_message_id": sent["message_id"],
+                    "sent_at_ms": sent_at_ms,
                     "partial_text": watch["text"],
                     "created_at": int(time.time()),
                 },
             )
+            is_stall = watch["state"] == "SUSPECT_STALL"
+            detail = watch.get("activity_detail") or ""
+            diag = watch.get("diagnostics") or {}
+            if is_stall:
+                prompt_msg = (
+                    f"Grok Bot '{bot['name']}' appears stalled (send_status={diag.get('send_status')}, "
+                    f"activity={detail or 'idle'}, elapsed={watch.get('elapsed_s')}s). "
+                    "Choose 'nudge' to send an explicit follow-up, 'collect' to keep waiting, or 'abort'."
+                )
+                choices = ["nudge", "collect", "abort"]
+            else:
+                detail_note = f" (current activity: {detail})" if detail else ""
+                prompt_msg = (
+                    f"Grok Bot '{bot['name']}' accepted the task (delivery={sent['delivery']}) "
+                    f"and is still working in its cloud computer{detail_note}. Resume this job to collect its final reply."
+                )
+                choices = ["collect"]
             return {
                 "status": "needs_input",
                 "input_request": {
                     "kind": "clarification",
-                    "prompt": (
-                        f"Grok Bot '{bot['name']}' accepted the task (delivery={sent['delivery']}) "
-                        "and is still working in its cloud computer. Resume this job to collect its final reply."
-                    ),
-                    "choices": ["collect"],
+                    "prompt": prompt_msg,
+                    "choices": choices,
                     "action_url": None,
-                    "expires_at": _utc_iso_after(3600),
+                    "expires_at": _utc_iso_after(86400),
                 },
                 "remote_session_id": composite_sid,
                 "checkpoint_token": checkpoint,
@@ -819,6 +968,7 @@ def _execute_webhook(params: dict[str, Any], *, prompt: str, data_dir: pathlib.P
 
 
 def _handle_dispatch(params: dict[str, Any]) -> dict[str, Any]:
+    dispatch_t0 = time.monotonic()
     data_dir = _data_dir()
     mode = _select_mode()
     prompt = str(params.get("prompt") or "").strip()
@@ -840,7 +990,7 @@ def _handle_dispatch(params: dict[str, Any]) -> dict[str, Any]:
                 "remote_session_id": str(params.get("remote_session_id") or f"grok-bot-empty-{secrets.token_hex(6)}"),
                 "checkpoint_token": secrets.token_hex(16),
             }
-        return _execute_cloud(params, prompt=prompt, creds=creds, data_dir=data_dir)
+        return _execute_cloud(params, prompt=prompt, creds=creds, data_dir=data_dir, dispatch_t0=dispatch_t0)
 
     if not prompt:
         return {
@@ -910,15 +1060,52 @@ def _handle_resume(params: dict[str, Any]) -> dict[str, Any]:
         return _execute_cloud({**orig, "run_id": params.get("run_id") or orig.get("run_id")}, prompt=orig_prompt, creds=polled, data_dir=data_dir)
 
     if pending and pending.get("kind") == "watch_pending":
+        resume_t0 = time.monotonic()
         creds = _cloud_credentials(data_dir)
         if not creds:
             return _needs_pkce_login(data_dir=data_dir, original_params=params)
         run_id = str(params.get("run_id") or "grok-bot-resume")
-        timeout_s = _effective_watch_timeout(params)
-        client = _make_cloud_client(creds)
+        action = str(params.get("user_input") or "collect").strip().lower()
         bot_id = str(pending["bot_id"])
         session_id = str(pending.get("session_id") or "")
         bot_name = str(pending.get("bot_name") or bot_id)
+        if action == "abort":
+            _delete_pending_state(data_dir, checkpoint)
+            return {
+                "status": "completed",
+                "brief_markdown": f"Aborted waiting for Grok Bot '{bot_name}'.",
+                "citations": [],
+                "artifacts": [],
+                "remote_session_id": f"{bot_id}::{session_id}",
+                "usage": {"billing_mode": "subscription", "resolved_model_observable": False},
+                "quota_hint": None,
+            }
+        client = _make_cloud_client(creds)
+        if action == "nudge":
+            # Explicit human/Brain nudge only, gated by fresh read-only idle check
+            try:
+                st_rows = client.list_agent_statuses([bot_id], timeout_s=8.0)
+                is_busy = bool(st_rows and (st_rows[0]["is_running"] or st_rows[0]["is_composing"] or st_rows[0]["has_running_subagents"]))
+                if is_busy:
+                    detail = st_rows[0].get("activity_detail") or "working"
+                    _emit_progress(run_id, "running", 40, f"Skipped nudge: Bot is actively running ({detail})")
+                else:
+                    sent = client.send_message(
+                        bot_id=bot_id,
+                        text="请汇报当前任务进度；如已完成请直接返回完整结果。",
+                        session_id=session_id,
+                        timeout_s=15.0,
+                    )
+                    pending["sent_message_id"] = sent["message_id"]
+                    pending["sent_at_ms"] = int(time.time() * 1000)
+            except cc.CloudError as exc:
+                auth_pause = _map_cloud_error(exc, data_dir=data_dir, params=params)
+                if auth_pause is not None:
+                    return auth_pause
+                raise
+
+        rpc_budget_s = _rpc_budget_seconds(params)
+        watch_budget_s = max(5.0, rpc_budget_s - (time.monotonic() - resume_t0) - 18.0)
         try:
             watch = client.watch_reply(
                 bot_id=bot_id,
@@ -926,9 +1113,9 @@ def _handle_resume(params: dict[str, Any]) -> dict[str, Any]:
                 generation=int(pending.get("generation") or 0),
                 after_updated_seq=str(pending.get("after_updated_seq") or "0"),
                 sent_message_id=pending.get("sent_message_id"),
-                timeout_s=timeout_s,
-                probe_intervals_s=_parse_probe_intervals(),
-                auto_nudge=_auto_nudge_enabled(),
+                sent_at_ms=pending.get("sent_at_ms"),
+                timeout_s=watch_budget_s,
+                stale_timeout_s=_stale_timeout_seconds(),
                 on_progress=lambda phase, pct, msg, pt: _emit_progress(run_id, phase, pct, msg, pt),
             )
         except cc.CloudError as exc:
@@ -955,18 +1142,26 @@ def _handle_resume(params: dict[str, Any]) -> dict[str, Any]:
                 },
                 "quota_hint": None,
             }
+        # Preserve original created_at (never refresh TTL on resume)
         pending["generation"] = watch["generation"]
         pending["after_updated_seq"] = watch["after_updated_seq"]
         if watch["text"]:
             pending["partial_text"] = watch["text"]
         _save_pending_state(data_dir, checkpoint, pending)
-        remaining_ttl = max(60, int(3600 - (time.time() - int(pending.get("created_at") or time.time()))))
+        remaining_ttl = max(60, int(86400 - (time.time() - int(pending.get("created_at") or time.time()))))
+        is_stall = watch["state"] == "SUSPECT_STALL"
+        detail = watch.get("activity_detail") or ""
+        prompt_msg = (
+            f"Grok Bot '{bot_name}' appears stalled (activity={detail or 'idle'}). Choose 'nudge', 'collect', or 'abort'."
+            if is_stall
+            else f"Grok Bot '{bot_name}' is still working{f' ({detail})' if detail else ''}. Resume again shortly to collect its final reply."
+        )
         return {
             "status": "needs_input",
             "input_request": {
                 "kind": "clarification",
-                "prompt": f"Grok Bot '{bot_name}' is still working. Resume again shortly to collect its final reply.",
-                "choices": ["collect"],
+                "prompt": prompt_msg,
+                "choices": ["nudge", "collect", "abort"] if is_stall else ["collect"],
                 "action_url": None,
                 "expires_at": _utc_iso_after(remaining_ttl),
             },
@@ -1159,7 +1354,171 @@ def _run_cli(args: list[str]) -> int:
             print(content)
         return 0
 
-    print("Usage: server.py [login [--no-open] | status | bots | transcript <bot> [--limit N]]", file=sys.stderr)
+    if cmd == "send":
+        creds = _cloud_credentials(data_dir)
+        if not creds:
+            print("Not signed in. Run: python3 plugins/grok-bot/server.py login", file=sys.stderr)
+            return 1
+        target_arg = args[1] if len(args) > 1 and not args[1].startswith("--") else "default"
+        prompt_text = ""
+        if_idle = "--if-idle" in args[1:]
+        i = 1
+        while i < len(args):
+            tok = args[i]
+            if tok == "--prompt" and i + 1 < len(args):
+                prompt_text = args[i + 1]
+                i += 2
+                continue
+            if tok == "--prompt-file" and i + 1 < len(args):
+                src = args[i + 1]
+                prompt_text = sys.stdin.read() if src == "-" else pathlib.Path(src).read_text(encoding="utf-8")
+                i += 2
+                continue
+            i += 1
+        prompt_text = prompt_text.strip()
+        if not prompt_text:
+            print("Provide --prompt <text> or --prompt-file <path|->", file=sys.stderr)
+            return 2
+        client = _make_cloud_client(creds)
+        bots = client.list_bots(timeout_s=15.0)
+        bot, sess_id = _resolve_bot_for_target(bots, target_arg)
+        if if_idle:
+            st_rows = client.list_agent_statuses([bot["id"]], timeout_s=10.0)
+            if st_rows and (st_rows[0]["is_running"] or st_rows[0]["is_composing"] or st_rows[0]["has_running_subagents"]):
+                print(
+                    json.dumps(
+                        {
+                            "skipped": True,
+                            "reason": "bot_busy",
+                            "bot_id": bot["id"],
+                            "bot_name": bot["name"],
+                            "activity_detail": st_rows[0].get("activity_detail") or "",
+                        },
+                        ensure_ascii=False,
+                    ),
+                    file=sys.stderr,
+                )
+                return 4
+        if os.environ.get("GROK_BOT_WAKE_SANDBOX", "1").strip().lower() not in ("0", "false", "no"):
+            try:
+                client.ensure_sandbox(wake=True, timeout_s=10.0)
+            except cc.CloudError:
+                pass
+        tail = client.list_transcript(bot_id=bot["id"], session_id=sess_id, limit=1, timeout_s=10.0)
+        sent_at_ms = int(time.time() * 1000)
+        sent = client.send_message(bot_id=bot["id"], text=prompt_text, session_id=sess_id, timeout_s=15.0)
+        run_id = f"gb-{int(time.time())}-{secrets.token_hex(4)}"
+        handle = {
+            "run_id": run_id,
+            "bot_id": bot["id"],
+            "bot_name": bot["name"],
+            "session_id": sess_id,
+            "message_id": sent["message_id"],
+            "sent_at_ms": sent_at_ms,
+            "delivery": sent["delivery"],
+            "generation": tail["generation"],
+            "after_updated_seq": tail["after_updated_seq"],
+            "created_at": int(time.time()),
+        }
+        handle_path = _safe_run_path(data_dir, run_id, ".json")
+        cc._write_json_private(handle_path, handle)
+        print(json.dumps({**handle, "handle_file": str(handle_path)}, ensure_ascii=False, indent=2))
+        return 0
+
+    if cmd == "watch":
+        creds = _cloud_credentials(data_dir)
+        if not creds:
+            print("Not signed in. Run: python3 plugins/grok-bot/server.py login", file=sys.stderr)
+            return 1
+        if len(args) < 2 or args[1].startswith("--"):
+            print("Usage: server.py watch <run_id> [--timeout 1800] [--notify-macos]", file=sys.stderr)
+            return 2
+        run_id = args[1].strip()
+        timeout_s = 1800.0
+        notify_mac = "--notify-macos" in args[2:]
+        for idx, tok in enumerate(args[2:], start=2):
+            if tok == "--timeout" and idx + 1 < len(args):
+                try:
+                    timeout_s = max(5.0, min(float(args[idx + 1]), 3600.0))
+                except ValueError:
+                    pass
+        try:
+            handle_path = _safe_run_path(data_dir, run_id, ".json")
+            status_path = _safe_run_path(data_dir, run_id, ".status.json")
+            result_path = _safe_run_path(data_dir, run_id, ".result.md")
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if not handle_path.is_file():
+            print(f"Run handle not found: {handle_path}", file=sys.stderr)
+            return 1
+        handle = json.loads(handle_path.read_text(encoding="utf-8"))
+        client = _make_cloud_client(creds)
+
+        def _write_status(snap: dict[str, Any]) -> None:
+            payload = {
+                "run_id": run_id,
+                "bot_id": handle["bot_id"],
+                "bot_name": handle.get("bot_name", ""),
+                "updated_at_iso": _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+                **snap,
+            }
+            try:
+                cc._write_json_private(status_path, payload)
+            except OSError:
+                pass
+
+        try:
+            # CLI watch mode: NEVER emit JSON-RPC lines to stdout (stdout stays pure final Markdown)
+            watch = client.watch_reply(
+                bot_id=str(handle["bot_id"]),
+                session_id=str(handle.get("session_id") or ""),
+                generation=int(handle.get("generation") or 0),
+                after_updated_seq=str(handle.get("after_updated_seq") or "0"),
+                sent_message_id=handle.get("message_id"),
+                sent_at_ms=handle.get("sent_at_ms"),
+                timeout_s=timeout_s,
+                stale_timeout_s=_stale_timeout_seconds(),
+                on_progress=None,
+                on_status_snapshot=_write_status,
+            )
+        except cc.CloudError as exc:
+            _write_status({"state": "FAILED", "error": str(exc)})
+            print(str(exc), file=sys.stderr)
+            return 1
+
+        handle["generation"] = watch["generation"]
+        handle["after_updated_seq"] = watch["after_updated_seq"]
+        try:
+            cc._write_json_private(handle_path, handle)
+        except OSError:
+            pass
+
+        if watch["state"] == "COMPLETED":
+            _write_text_private(result_path, watch["text"])
+            if notify_mac:
+                _notify_macos("Grok Bot", "Cloud task completed")
+            sys.stdout.write(watch["text"] + "\n")
+            sys.stdout.flush()
+            return 0
+        if watch["state"] == "SUSPECT_STALL":
+            if notify_mac:
+                _notify_macos("Grok Bot", "Cloud task may be stalled")
+            print(json.dumps({"state": "SUSPECT_STALL", "run_id": run_id, "diagnostics": watch["diagnostics"]}, ensure_ascii=False), file=sys.stderr)
+            return 2
+        print(
+            json.dumps(
+                {"state": "WORKING", "run_id": run_id, "elapsed_s": watch["elapsed_s"], "activity_detail": watch["activity_detail"]},
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 3
+
+    print(
+        "Usage: server.py [login [--no-open] | status | bots | transcript <bot> [--limit N] | send <bot> --prompt ... [--if-idle] | watch <run_id> [--timeout 1800] [--notify-macos]]",
+        file=sys.stderr,
+    )
     return 2
 
 
