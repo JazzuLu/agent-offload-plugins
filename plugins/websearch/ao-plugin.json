@@ -45,8 +45,11 @@
     "permissions": {
       "network": [
         "api.tavily.com",
+        "app.tavily.com",
         "s.jina.ai",
-        "google.serper.dev"
+        "jina.ai",
+        "google.serper.dev",
+        "serper.dev"
       ],
       "env": [
         "TAVILY_API_KEY",

@@ -59,8 +59,59 @@ def _send_error(rid: Any, code: int, message: str, *, category: str = "internal"
     )
 
 
+def _atomic_replace_retry(src: pathlib.Path, dst: pathlib.Path, *, retries: int = 8) -> None:
+    delay = 0.01
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if attempt + 1 >= retries or not (isinstance(exc, PermissionError) or winerr in (5, 32, 33)):
+                raise
+            time.sleep(delay)
+            delay = min(0.2, delay * 2.0)
+
+
+def _load_saved_credentials() -> dict[str, Any]:
+    ddir = _data_dir()
+    if ddir is None:
+        return {}
+    cfile = ddir / "credentials.json"
+    if not cfile.is_file():
+        return {}
+    try:
+        obj = json.loads(cfile.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_credentials(creds: dict[str, Any]) -> None:
+    ddir = _data_dir()
+    if ddir is None:
+        return
+    cfile = ddir / "credentials.json"
+    tmp = ddir / f".credentials.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(creds, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+    _atomic_replace_retry(tmp, cfile)
+    if os.name != "nt":
+        try:
+            os.chmod(cfile, 0o600)
+        except OSError:
+            pass
+
+
 def _api_key() -> str:
-    return (os.environ.get("GEMINI_API_KEY") or "").strip()
+    env_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+    return str(_load_saved_credentials().get("GEMINI_API_KEY") or "").strip()
 
 
 def _validate_api_base(raw_base: str) -> str:
@@ -105,17 +156,21 @@ def _save_session_record(remote_session_id: str, meta: dict[str, Any]) -> None:
         existing = dict(ordered[-100:])
     tmp = ddir / f".sessions.{os.getpid()}.tmp"
     tmp.write_text(json.dumps(existing, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, sfile)
+    _atomic_replace_retry(tmp, sfile)
 
 
 def _auth_needs_input(run_id: str, remote_session_id: str | None, reason: str) -> dict[str, Any]:
+    token = secrets.token_hex(16)
     return {
         "status": "needs_input",
+        "checkpoint_token": token,
         "input_request": {
             "kind": "auth_login",
             "prompt": reason,
             "action_url": AUTH_ACTION_URL,
-            "checkpoint_token": secrets.token_hex(16),
+            "secret_fields": [
+                {"name": "GEMINI_API_KEY", "label": "Gemini API Key", "secret": True, "required": True}
+            ],
         },
         "remote_session_id": remote_session_id or f"gemini-app-pending-{run_id}",
     }
@@ -348,10 +403,10 @@ def _execute_interaction(
         _save_session_record(interaction_id, {"target": target, "agent": chosen_target, "status": status})
         return {
             "status": "needs_input",
+            "checkpoint_token": secrets.token_hex(16),
             "input_request": {
                 "kind": "clarification",
                 "prompt": f"Gemini Deep Research interaction `{interaction_id}` is still running. Resume this job shortly to fetch the completed report.",
-                "checkpoint_token": secrets.token_hex(16),
             },
             "remote_session_id": interaction_id,
         }
@@ -386,7 +441,27 @@ def _execute_interaction(
     }
 
 
+def _handle_configure_auth(params: dict[str, Any]) -> dict[str, Any]:
+    fields = params.get("fields")
+    if not isinstance(fields, dict):
+        raise ValueError("plugin/configure_auth requires a fields object")
+    key = str(fields.get("GEMINI_API_KEY") or fields.get("api_key") or "").strip()
+    if not key:
+        raise ValueError("GEMINI_API_KEY is required")
+    creds = _load_saved_credentials()
+    creds["GEMINI_API_KEY"] = key
+    _save_credentials(creds)
+    return {"ok": True, "configured_keys": ["GEMINI_API_KEY"], "message": "GEMINI_API_KEY saved."}
+
+
 def main() -> int:
+    for stream, repl in ((sys.stdout, True), (sys.stderr, True), (sys.stdin, False)):
+        try:
+            reconf = getattr(stream, "reconfigure", None)
+            if callable(reconf):
+                reconf(encoding="utf-8", errors="replace") if repl else reconf(encoding="utf-8")
+        except Exception:
+            pass
     for line in sys.stdin:
         raw = line.strip()
         if not raw:
@@ -424,6 +499,8 @@ def main() -> int:
                 _send({"jsonrpc": "2.0", "id": rid, "result": result})
             elif method == "plugin/cancel":
                 _send({"jsonrpc": "2.0", "id": rid, "result": {"cancelled": True, "partial_markdown": ""}})
+            elif method == "plugin/configure_auth":
+                _send({"jsonrpc": "2.0", "id": rid, "result": _handle_configure_auth(params)})
             else:
                 _send_error(rid, -32601, f"Unknown method: {method}", category="protocol")
         except _RpcAvailabilityError as exc:

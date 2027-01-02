@@ -625,16 +625,17 @@ def _write_text_private(path: pathlib.Path, text: str) -> None:
     tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
     raw = text.encode("utf-8")
     try:
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
         try:
             os.write(fd, raw)
         finally:
             os.close(fd)
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, path)
+        if os.name != "nt":
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        cc._atomic_replace_retry(tmp, path)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)
@@ -1176,6 +1177,29 @@ def _handle_resume(params: dict[str, Any]) -> dict[str, Any]:
     return _handle_dispatch(merged)
 
 
+def _handle_configure_auth(params: dict[str, Any]) -> dict[str, Any]:
+    fields = params.get("fields")
+    if not isinstance(fields, dict) or not fields:
+        raise _RpcTypedError("plugin/configure_auth requires a non-empty fields object", rpc_code=-32602, category="validation")
+    data_dir = _data_dir()
+    if data_dir is None:
+        raise _RpcTypedError("AO_PLUGIN_DATA_DIR is required to persist credentials", rpc_code=-32602, category="validation")
+    access = str(fields.get("GROK_BOT_ACCESS_TOKEN") or fields.get("access_token") or "").strip()
+    refresh = str(fields.get("GROK_BOT_REFRESH_TOKEN") or fields.get("refresh_token") or "").strip()
+    team_id = str(fields.get("GROK_BOT_TEAM_ID") or fields.get("team_id") or "").strip()
+    if not access:
+        raise _RpcTypedError("GROK_BOT_ACCESS_TOKEN / access_token is required", rpc_code=-32602, category="validation")
+    saved = cc.load_saved_credentials(data_dir) or {}
+    saved["accessToken"] = access
+    if refresh:
+        saved["refreshToken"] = refresh
+    if team_id:
+        saved["teamId"] = team_id
+    cc.save_credentials(data_dir, saved)
+    configured = [k for k in ("GROK_BOT_ACCESS_TOKEN", "GROK_BOT_REFRESH_TOKEN", "GROK_BOT_TEAM_ID") if fields.get(k) or fields.get(k.replace("GROK_BOT_", "").lower())]
+    return {"ok": True, "configured_keys": configured or ["access_token"], "message": "Grok Bot credentials saved."}
+
+
 def _handle_cancel(params: dict[str, Any]) -> dict[str, Any]:
     del params
     return {"cancelled": True, "partial_markdown": ""}
@@ -1212,6 +1236,8 @@ def _run_rpc_loop() -> int:
                 result = _handle_resume(params)
             elif method == "plugin/cancel":
                 result = _handle_cancel(params)
+            elif method == "plugin/configure_auth":
+                result = _handle_configure_auth(params)
             else:
                 _send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"Unknown method: {method}"}})
                 continue
