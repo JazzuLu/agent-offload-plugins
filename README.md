@@ -3,7 +3,7 @@
 [![CI](https://github.com/JazzuLu/agent-offload-plugins/actions/workflows/ci.yml/badge.svg)](https://github.com/JazzuLu/agent-offload-plugins/actions/workflows/ci.yml)
 ![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(Python%203.10%2B%20stdlib)-brightgreen)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
-[![Release](https://img.shields.io/badge/release-v0.3.0-blue)](https://github.com/JazzuLu/agent-offload-plugins/releases)
+[![Release](https://img.shields.io/badge/release-v0.4.0-blue)](https://github.com/JazzuLu/agent-offload-plugins/releases)
 [![Plugin Marketplace](https://img.shields.io/badge/marketplace-EN%20%7C%20%E4%B8%AD%E6%96%87-6366f1)](https://agentoffload.dev/plugins/)
 [![Docs Portal](https://img.shields.io/badge/docs-agentoffload.dev-10b981)](https://agentoffload.dev/)
 
@@ -24,7 +24,7 @@ Browse interactive cards, trust disclosures, and GitHub Discussions ratings on t
 
 | Plugin ID | Marketplace | Directory | Kind | Trust Tier | Quota Isolation | Summary |
 | --- | --- | --- | --- | --- | --- | --- |
-| `official/grok-bot` | [Details](https://agentoffload.dev/plugins/official-grok-bot/) | [`plugins/grok-bot`](plugins/grok-bot) | `connector` (`personal-agent`) | `external` | `independent_consumer` | Async web & X deep research via official xAI Responses API (`web_search` + `x_search`) with `needs_input` resume & citations. |
+| `official/grok-bot` | [Details](https://agentoffload.dev/plugins/official-grok-bot/) | [`plugins/grok-bot`](plugins/grok-bot) | `connector` (`personal-agent`) | `external` | `independent_consumer` | Real Grok Bot (`sand` 24/7 cloud-computer teammates) via isolated browser PKCE Cloud RPC, `sand-host` HTTP Gateway, or Official Routine Webhooks with independent weekly quota reporting. |
 | `official/gemini-app` | [Details](https://agentoffload.dev/plugins/official-gemini-app/) | [`plugins/gemini-app`](plugins/gemini-app) | `connector` (`personal-agent`) | `external` | `independent_consumer` | Async Google Gemini Deep Research via official Interactions API with background polling, citations & `previous_interaction_id` resume. |
 | `official/muse` | [Details](https://agentoffload.dev/plugins/official-muse/) | [`plugins/muse`](plugins/muse) | `connector` (`personal-agent`) | `external` | `independent_consumer` | Async research & agentic tasks via official Meta Model API (`muse-spark` / `muse-wonder-1.0`) with `needs_input` auth & resume. |
 | `official/websearch` | [Details](https://agentoffload.dev/plugins/official-websearch/) | [`plugins/websearch`](plugins/websearch) | `connector` (`gateway-bridge`) | `external` | `independent_consumer` | Pure-stdlib multi-provider web search (Tavily, Jina, Serper) for non-Magpie users with explicit env-key isolation. |

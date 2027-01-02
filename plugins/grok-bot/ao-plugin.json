@@ -2,17 +2,17 @@
   "schema_version": 1,
   "api_version": "2.0",
   "id": "official/grok-bot",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "kind": "connector",
   "subtype": "personal-agent",
   "name": {
-    "en": "Grok Bot Deep Research",
-    "zh": "Grok Bot 深度调研"
+    "en": "Grok Bot (Cloud Computer Agent)",
+    "zh": "Grok Bot（云端电脑自治队友）"
   },
   "summary": {
-    "en": "Dispatch async web/X deep research on your Grok Bot quota and return an injection-safe handoff capsule straight to your Brain.",
-    "zh": "调用你的 Grok Bot 额度执行异步网页/X 深度调研，将隔离胶囊直接回流给 Brain 写稿。"
+    "en": "Dispatch tasks to real Grok Bot (sand) 24/7 cloud-computer teammates via isolated browser PKCE Cloud RPC, sand-host HTTP Gateway, or Official Routine Webhooks with independent weekly quota reporting.",
+    "zh": "通过独立浏览器 PKCE 云端协议、sand-host 网关或官方 Routine Webhook 调度真正的 Grok Bot（云端电脑自治队友），并上报独立周额度。"
   },
   "provides": [
     "connector.personal_agent"
@@ -42,17 +42,33 @@
   "trust_tier": "external",
   "billing_hint": "subscription",
   "trust": {
-    "integration_mode": "official-api",
+    "integration_mode": "local-authorized-bridge",
     "quota_isolation": "independent_consumer",
     "writes_workspace": false,
     "permissions": {
       "network": [
-        "api.x.ai"
+        "api2.cursor.sh",
+        "cursor.com"
       ],
       "env": [
-        "XAI_API_KEY",
-        "GROK_BOT_API_BASE",
-        "GROK_BOT_MODEL"
+        "GROK_BOT_MODE",
+        "GROK_BOT_ACCESS_TOKEN",
+        "GROK_BOT_REFRESH_TOKEN",
+        "GROK_BOT_TEAM_ID",
+        "GROK_BOT_DEFAULT_ID",
+        "GROK_BOT_API_ORIGIN",
+        "GROK_BOT_CLIENT_VERSION",
+        "GROK_BOT_WAKE_SANDBOX",
+        "GROK_BOT_STALE_TIMEOUT_S",
+        "GROKBOT_GATEWAY_URL",
+        "SAND_GATEWAY_TOKEN",
+        "GROK_BOT_WEBHOOK_URL",
+        "GROK_BOT_WEBHOOK_KEY",
+        "GROK_BOT_BRIDGE_URL",
+        "GROK_BOT_BRIDGE_KEY",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY"
       ],
       "filesystem": [
         "plugin_data_dir_only"
