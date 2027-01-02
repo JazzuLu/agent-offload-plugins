@@ -2,17 +2,26 @@
   "schema_version": 1,
   "api_version": "2.0",
   "id": "official/muse",
-  "version": "0.1.0",
+  "version": "0.2.0",
+  "breaking": true,
+  "breaking_notes": {
+    "en": "v0.2.0 replaces the legacy MODEL_API_KEY (api.meta.ai/v1/responses) endpoint with real Meta Muse Personal Agent (Muse Secure VM) Muse Link / Gateway / Webhook transport. Re-authenticate via Muse Gadget SDK token or gateway after upgrading.",
+    "zh": "v0.2.0 从旧版 MODEL_API_KEY（api.meta.ai/v1/responses）切换为真正的 Meta Muse Personal Agent（Muse Secure VM）Muse Link / 网关 / Webhook 传输，升级后需重新配置 Gadget SDK 凭据或网关。"
+  },
+  "auth_migration": {
+    "from": "meta_model_api_key",
+    "to": "muse_gadget_link_and_bridge"
+  },
   "license": "MIT",
   "kind": "connector",
   "subtype": "personal-agent",
   "name": {
-    "en": "Muse Personal Agent",
-    "zh": "Muse 个人助手"
+    "en": "Muse Personal Agent (Secure VM)",
+    "zh": "Muse 个人助手（Secure VM）"
   },
   "summary": {
-    "en": "Unlock your Meta Muse agentic quota via the official Meta Model API (/v1/responses) from any Brain CLI.",
-    "zh": "通过官方 Meta Model API 接入 Muse 个人助手额度，在任意 CLI 中直接派发异步调研与日常任务。"
+    "en": "Dispatch tasks to real Meta Muse Personal Agent (Muse Secure VM) via official Muse Link (Noise_XX over WebSocket), local/Tailnet HTTP Gateway, or Webhook with human-in-the-loop approval resume.",
+    "zh": "通过官方 Muse Link（Noise_XX WebSocket）、本地/Tailnet HTTP 网关或 Webhook 调度真正的 Meta Muse Personal Agent（Muse Secure VM），并支持人工审批暂停与恢复。"
   },
   "provides": [
     "connector.personal_agent"
@@ -39,19 +48,33 @@
     ]
   },
   "trust_tier": "external",
-  "billing_hint": "free-quota",
+  "billing_hint": "subscription",
   "trust": {
-    "integration_mode": "official-api",
+    "integration_mode": "local-authorized-bridge",
     "quota_isolation": "independent_consumer",
     "writes_workspace": false,
     "permissions": {
       "network": [
-        "api.meta.ai"
+        "api.muse.ai",
+        "hatch.metaaivm.com"
       ],
       "env": [
-        "MODEL_API_KEY",
-        "MUSE_API_BASE",
-        "MUSE_MODEL"
+        "MUSE_MODE",
+        "MUSE_NODE_ID",
+        "MUSE_SDK_TOKEN",
+        "MUSE_REFRESH_TOKEN",
+        "MUSE_VM_ID",
+        "MUSE_DEFAULT_SESSION_ID",
+        "MUSE_STALE_TIMEOUT_S",
+        "MUSE_GATEWAY_URL",
+        "MUSE_GATEWAY_TOKEN",
+        "MUSE_WEBHOOK_URL",
+        "MUSE_WEBHOOK_KEY",
+        "MUSE_BRIDGE_URL",
+        "MUSE_BRIDGE_KEY",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "NO_PROXY"
       ],
       "filesystem": [
         "plugin_data_dir_only"
