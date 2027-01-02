@@ -88,7 +88,7 @@ python3 scripts/package_plugins.py
 
 ## Security & Compliance Boundaries
 
-- **Zero private auth scraping**: Official plugins never read third-party private credential files or scrape browser cookies (strictly aligned with [`agent-offload`'s Anti-Roadmap](https://agentoffload.dev/docs/roadmap/)).
+- **Zero private auth scraping**: Official plugins never read third-party private credential files or scrape browser cookies (strictly aligned with [`agent-offload`'s Anti-Roadmap](https://github.com/JazzuLu/agent-offload/blob/main/ROADMAP.md#anti-roadmap-explicit-non-goals)).
 - **Empty-env isolation & SHA-256 pinning**: All Tier-2 plugins execute as ephemeral per-turn subprocesses under `plugin_rpc.py`'s empty-environment allowlist (`env={}`) and verify-on-exec `tree_sha256` pinning (not a VM/seccomp sandbox).
 - **100% Python stdlib**: Official connectors run directly on Python 3.10+ across macOS, Linux, and Windows with no build step or third-party runtime packages.
 
