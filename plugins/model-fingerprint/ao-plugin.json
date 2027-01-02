@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "api_version": "2.1",
+  "id": "official/model-fingerprint",
+  "version": "0.1.0",
+  "license": "MIT",
+  "kind": "diagnostic",
+  "subtype": "fingerprint",
+  "default_install": true,
+  "removable": true,
+  "name": {
+    "en": "Model Fingerprint & Degradation Detector",
+    "zh": "模型指纹与降智检测"
+  },
+  "summary": {
+    "en": "Keyless, deterministic local fingerprint & degradation oracle combining single-token JSD self-baseline drift, API side-channel checks, and randomized-seed IQ canaries.",
+    "zh": "零密钥、本地确定性模型指纹与降智检测探针：融合单 Token JSD 自基线漂移、接口旁路信号与随机种子 IQ 金丝雀。"
+  },
+  "provides": [
+    "diagnostic.fingerprint"
+  ],
+  "capabilities": [
+    "self_baseline_jsd",
+    "sidechannel_probe",
+    "deterministic_iq_canary",
+    "group_mixture_aware"
+  ],
+  "compatibility": {
+    "min_ao_version": "3.5.0",
+    "os": [
+      "macos",
+      "linux",
+      "windows"
+    ],
+    "runtimes": [
+      {
+        "name": "python3",
+        "min_version": "3.10.0"
+      }
+    ]
+  },
+  "trust_tier": "read",
+  "billing_hint": "local-free",
+  "trust": {
+    "integration_mode": "official-api",
+    "quota_isolation": "local",
+    "writes_workspace": false,
+    "permissions": {
+      "network": [],
+      "env": [],
+      "filesystem": [
+        "plugin_data_dir_only"
+      ]
+    }
+  },
+  "transport": {
+    "type": "stdio-rpc",
+    "protocol_version": "2.1",
+    "command": [
+      "python3",
+      "server.py"
+    ]
+  }
+}
