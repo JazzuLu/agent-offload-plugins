@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import json
 import os
+import pathlib
 import secrets
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -92,12 +94,71 @@ def _validate_api_base(raw_base: str, default_base: str, env_name: str) -> str:
     raise ValueError(f"{env_name} must use https:// (or loopback http:// for local tests): {base!r}")
 
 
+def _data_dir() -> pathlib.Path | None:
+    raw = (os.environ.get("AO_PLUGIN_DATA_DIR") or "").strip()
+    if not raw:
+        return None
+    p = pathlib.Path(raw).expanduser().resolve()
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _atomic_replace_retry(src: pathlib.Path, dst: pathlib.Path, *, retries: int = 8) -> None:
+    delay = 0.01
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if attempt + 1 >= retries or not (isinstance(exc, PermissionError) or winerr in (5, 32, 33)):
+                raise
+            time.sleep(delay)
+            delay = min(0.2, delay * 2.0)
+
+
+def _load_saved_credentials() -> dict[str, str]:
+    ddir = _data_dir()
+    if ddir is None:
+        return {}
+    cfile = ddir / "credentials.json"
+    if not cfile.is_file():
+        return {}
+    try:
+        obj = json.loads(cfile.read_text(encoding="utf-8"))
+        return {str(k): str(v).strip() for k, v in obj.items() if isinstance(v, str) and v.strip()} if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_credentials(creds: dict[str, str]) -> None:
+    ddir = _data_dir()
+    if ddir is None:
+        return
+    cfile = ddir / "credentials.json"
+    tmp = ddir / f".credentials.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(creds, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+    _atomic_replace_retry(tmp, cfile)
+    if os.name != "nt":
+        try:
+            os.chmod(cfile, 0o600)
+        except OSError:
+            pass
+
+
 def _configured_keys() -> dict[str, str]:
-    return {
-        prov: (os.environ.get(env_name) or "").strip()
-        for prov, env_name in ENV_KEYS.items()
-        if (os.environ.get(env_name) or "").strip()
-    }
+    saved = _load_saved_credentials()
+    out: dict[str, str] = {}
+    for prov, env_name in ENV_KEYS.items():
+        val = (os.environ.get(env_name) or "").strip() or saved.get(env_name, "")
+        if val:
+            out[prov] = val
+    return out
 
 
 def _select_provider(target: str) -> tuple[str | None, str]:
@@ -144,11 +205,16 @@ def _auth_needs_input(run_id: str, remote_session_id: str | None, provider: str 
     action_url = AUTH_URLS.get(provider or "tavily", AUTH_URLS["tavily"])
     return {
         "status": "needs_input",
+        "checkpoint_token": secrets.token_hex(16),
         "input_request": {
             "kind": "auth_login",
             "prompt": reason,
             "action_url": action_url,
-            "checkpoint_token": secrets.token_hex(16),
+            "secret_fields": [
+                {"name": "TAVILY_API_KEY", "label": "Tavily API Key", "secret": True, "required": False},
+                {"name": "JINA_API_KEY", "label": "Jina API Key", "secret": True, "required": False},
+                {"name": "SERPER_API_KEY", "label": "Serper API Key", "secret": True, "required": False},
+            ],
         },
         "remote_session_id": remote_session_id or f"websearch-pending-{run_id}",
     }
@@ -381,7 +447,33 @@ def _execute_search(
     }
 
 
+def _handle_configure_auth(params: dict[str, Any]) -> dict[str, Any]:
+    fields = params.get("fields")
+    if not isinstance(fields, dict) or not fields:
+        raise ValueError("plugin/configure_auth requires a non-empty fields object")
+    saved = _load_saved_credentials()
+    allowed = set(ENV_KEYS.values())
+    configured: list[str] = []
+    for k, v in fields.items():
+        key = str(k).strip()
+        val = str(v or "").strip()
+        if key in allowed and val:
+            saved[key] = val
+            configured.append(key)
+    if not configured:
+        raise ValueError("Provide at least one of TAVILY_API_KEY, JINA_API_KEY, or SERPER_API_KEY")
+    _save_credentials(saved)
+    return {"ok": True, "configured_keys": configured, "message": "Websearch credentials saved."}
+
+
 def main() -> int:
+    for stream, repl in ((sys.stdout, True), (sys.stderr, True), (sys.stdin, False)):
+        try:
+            reconf = getattr(stream, "reconfigure", None)
+            if callable(reconf):
+                reconf(encoding="utf-8", errors="replace") if repl else reconf(encoding="utf-8")
+        except Exception:
+            pass
     for line in sys.stdin:
         raw = line.strip()
         if not raw:
@@ -419,6 +511,8 @@ def main() -> int:
                 _send({"jsonrpc": "2.0", "id": rid, "result": result})
             elif method == "plugin/cancel":
                 _send({"jsonrpc": "2.0", "id": rid, "result": {"cancelled": True, "partial_markdown": ""}})
+            elif method == "plugin/configure_auth":
+                _send({"jsonrpc": "2.0", "id": rid, "result": _handle_configure_auth(params)})
             else:
                 _send_error(rid, -32601, f"Unknown method: {method}", category="protocol")
         except _RpcAvailabilityError as exc:

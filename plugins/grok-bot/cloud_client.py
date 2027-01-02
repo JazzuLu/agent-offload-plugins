@@ -288,23 +288,38 @@ def _retry_after_seconds(headers: Any) -> float | None:
         return None
 
 
+def _atomic_replace_retry(src: pathlib.Path, dst: pathlib.Path, *, retries: int = 8) -> None:
+    delay = 0.01
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if attempt + 1 >= retries or not (isinstance(exc, PermissionError) or winerr in (5, 32, 33)):
+                raise
+            time.sleep(delay)
+            delay = min(0.2, delay * 2.0)
+
+
 def _write_json_private(path: pathlib.Path, payload: dict[str, Any]) -> None:
     """Atomically write JSON with restrictive 0600 permissions inside plugin_data_dir."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
     raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     try:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
         fd = os.open(str(tmp), flags, 0o600)
         try:
             os.write(fd, raw)
         finally:
             os.close(fd)
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, path)
+        if os.name != "nt":
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        _atomic_replace_retry(tmp, path)
     except Exception:
         try:
             tmp.unlink(missing_ok=True)

@@ -47,7 +47,8 @@
     "writes_workspace": false,
     "permissions": {
       "network": [
-        "generativelanguage.googleapis.com"
+        "generativelanguage.googleapis.com",
+        "aistudio.google.com"
       ],
       "env": [
         "GEMINI_API_KEY",

@@ -56,7 +56,9 @@
     "permissions": {
       "network": [
         "api.muse.ai",
-        "hatch.metaaivm.com"
+        "hatch.metaaivm.com",
+        "gadgets.muse.ai",
+        "muse.ai"
       ],
       "env": [
         "MUSE_MODE",

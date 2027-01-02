@@ -138,13 +138,27 @@ def _chmod_private(path: pathlib.Path) -> None:
             pass
 
 
+def _atomic_replace_retry(src: pathlib.Path, dst: pathlib.Path, *, retries: int = 8) -> None:
+    delay = 0.01
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            winerr = getattr(exc, "winerror", None)
+            if attempt + 1 >= retries or not (isinstance(exc, PermissionError) or winerr in (5, 32, 33)):
+                raise
+            time.sleep(delay)
+            delay = min(0.2, delay * 2.0)
+
+
 def _write_json_atomic(path: pathlib.Path, data: dict[str, Any], *, private: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if private:
         _chmod_private(tmp)
-    os.replace(tmp, path)
+    _atomic_replace_retry(tmp, path)
     if private:
         _chmod_private(path)
 
@@ -471,11 +485,13 @@ def _run_link_dispatch(
     if res["state"] == "FAILED":
         raise LinkError(f"Muse Secure VM task failed: {res.get('activity_detail')}", code="TURN_FAILED")
     if res["state"] == "COMPLETED":
+        text_out = str(res.get("text") or "")
         return {
             "status": "completed",
             "run_id": run_id,
             "remote_session_id": session_id,
-            "output": res.get("text") or "",
+            "brief_markdown": text_out,
+            "output": text_out,
             "quota_hint": {"mode": "link", "vm_id": vm["vm_id"], "elapsed_s": res.get("elapsed_s")},
         }
     return _submit_only_result(run_id, session_id=session_id, vm_id=vm["vm_id"])
@@ -497,11 +513,13 @@ def _handle_dispatch(params: dict[str, Any]) -> dict[str, Any]:
     if mode == "gateway":
         gw = MuseGatewayClient(_env("MUSE_GATEWAY_URL"), _env("MUSE_GATEWAY_TOKEN"))
         res = gw.dispatch(target_id=target, prompt=prompt, session_id=session_id, run_id=run_id, timeout_s=min(30.0, rpc_budget_s))
+        text_out = str(res.get("brief_markdown") or res.get("output") or res.get("text") or "")
         return {
             "status": str(res.get("status") or "completed"),
             "run_id": str(res.get("run_id") or run_id),
             "remote_session_id": str(res.get("session_id") or session_id),
-            "output": str(res.get("output") or res.get("text") or ""),
+            "brief_markdown": text_out,
+            "output": text_out,
         }
 
     if mode == "webhook":
@@ -512,11 +530,13 @@ def _handle_dispatch(params: dict[str, Any]) -> dict[str, Any]:
             bridge_key=_env("MUSE_BRIDGE_KEY"),
         )
         res = wh.trigger(prompt=prompt, target_id=target, session_id=session_id, run_id=run_id, timeout_s=min(15.0, rpc_budget_s))
+        text_out = str(res.get("brief_markdown") or res.get("output") or res.get("text") or json.dumps(res, ensure_ascii=False))
         return {
             "status": "completed",
             "run_id": run_id,
             "remote_session_id": session_id,
-            "output": str(res.get("output") or res.get("text") or json.dumps(res, ensure_ascii=False)),
+            "brief_markdown": text_out,
+            "output": text_out,
         }
 
     return _run_link_dispatch(
@@ -558,6 +578,34 @@ def _handle_resume(params: dict[str, Any]) -> dict[str, Any]:
     return _handle_dispatch(merged)
 
 
+def _handle_configure_auth(params: dict[str, Any]) -> dict[str, Any]:
+    fields = params.get("fields")
+    if not isinstance(fields, dict) or not fields:
+        raise ValueError("plugin/configure_auth requires a non-empty fields object")
+    creds = _load_credentials()
+    key_map = {
+        "MUSE_NODE_ID": "node_id",
+        "node_id": "node_id",
+        "MUSE_SDK_TOKEN": "sdk_token",
+        "sdk_token": "sdk_token",
+        "MUSE_REFRESH_TOKEN": "refresh_token",
+        "refresh_token": "refresh_token",
+        "MUSE_GATEWAY_URL": "gateway_url",
+        "MUSE_GATEWAY_TOKEN": "gateway_token",
+    }
+    configured: list[str] = []
+    for k, v in fields.items():
+        dest = key_map.get(str(k).strip())
+        val = str(v or "").strip()
+        if dest and val:
+            creds[dest] = val
+            configured.append(str(k).strip())
+    if not configured:
+        raise ValueError("No recognized Muse credential fields provided")
+    _save_credentials(creds)
+    return {"ok": True, "configured_keys": configured, "message": "Muse credentials saved."}
+
+
 def _handle_cancel(params: dict[str, Any]) -> dict[str, Any]:
     run_id = str(params.get("run_id") or "").strip()
     if run_id:
@@ -571,6 +619,7 @@ _RPC_HANDLERS = {
     "plugin/dispatch": _handle_dispatch,
     "plugin/resume": _handle_resume,
     "plugin/cancel": _handle_cancel,
+    "plugin/configure_auth": _handle_configure_auth,
 }
 
 
